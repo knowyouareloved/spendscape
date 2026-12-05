@@ -10,7 +10,7 @@ Spendscape is a personal-finance dashboard that runs entirely in your browser. D
 - **Visualise your spending**: monthly stacked bars, category breakdown, top merchants, and a daily calendar heatmap.
 - **Write plain-language insights**, like your savings rate, which categories are rising, and how much you spend on weekends.
 
-🔗 **Live demo:** https://hsenieu2024-collab.github.io/spendscape/?demo
+🔗 **Live demo:** https://knowyouareloved.github.io/spendscape/?demo
 
 > 🔒 **Privacy by design.** There is no backend. Your file is read with the `FileReader` API and never leaves the tab. The only thing stored (in `localStorage`) is your category corrections.
 
@@ -64,7 +64,7 @@ Hand-written SVG with no charting library: stacked bars, donut, horizontal bars 
 ## Run it locally
 
 ```bash
-git clone https://github.com/hsenieu2024-collab/spendscape.git
+git clone https://github.com/knowyouareloved/spendscape.git
 cd spendscape
 python3 -m http.server 8000   # any static server works
 # open http://localhost:8000          (app)
