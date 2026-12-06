@@ -167,3 +167,9 @@ h1 em { font-style: normal; color: var(--accent); }
   .barlist li { grid-template-columns: 90px 1fr auto; }
   .table .desc { max-width: 160px; }
 }
+
+/* touch screens: 16px fields stop iOS zooming in on focus; thumb-sized legend chips */
+@media (hover: none) and (pointer: coarse) {
+  input, select, textarea { font-size: 16px; }
+  .legend button, [class*="legend"] button { min-height: 36px; padding-top: 6px; padding-bottom: 6px; }
+}
