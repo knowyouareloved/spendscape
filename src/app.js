@@ -456,7 +456,7 @@ function renderRange(footers) {
   const byMonth = new Map(footers.map(f => [f.month, f]));
   $('#range').replaceChildren(rangeChart({
     footers, fmt: fmtMoney, labelFor: monthName, shortLabelFor: shortMonth,
-    onSelect: month => trace(monthTrace(month, byMonth.get(month))),
+    onSelect: (month, label) => trace(monthTrace(month, byMonth.get(month)), label),
   }));
 }
 
@@ -697,10 +697,11 @@ function drawTransactions() {
 
 // ---------- Trace triggers: every sum on the page can show the rows behind it ----------
 
-function trace(spec) {
+/** `opener` is the control that was used: it gets the focus back when the sheet closes. */
+function trace(spec, opener) {
   openTrace(spec, {
     fetchRows: (query, page) => client.rows(query, page),
-    fmtMoney, fmtCount,
+    fmtMoney, fmtCount, opener,
     totalRows: state.results.summary.count,
   });
 }
@@ -713,7 +714,7 @@ function traceButton(text, label, spec) {
   const b = h('button', 'trace-btn', text);
   b.type = 'button';
   b.setAttribute('aria-label', triggerLabel(label, text));
-  b.addEventListener('click', () => trace(spec()));
+  b.addEventListener('click', () => trace(spec(), b));
   return b;
 }
 
@@ -745,7 +746,7 @@ function wireMerchantTraces(list, topMerchants) {
     button.addEventListener('click', e => e.stopPropagation());
     value.replaceChildren(button);
     li.classList.add('trace-mark');
-    li.addEventListener('click', () => trace(spec()));
+    li.addEventListener('click', () => trace(spec(), button));
   }
 }
 
@@ -773,7 +774,7 @@ function traceMarks(root, marks, spec, move) {
   };
   // What a key does on mark i; undefined for keys that are left to the browser (Tab, Esc…).
   const actionFor = (i, mark, key) => {
-    if (key === 'Enter' || key === ' ') return () => trace(spec(mark));
+    if (key === 'Enter' || key === ' ') return () => trace(spec(mark), mark);
     if (key === 'Home') return () => go(i, 0);
     if (key === 'End') return () => go(i, marks.length - 1);
     if (key.startsWith('Arrow')) return () => go(i, move(i, key));
@@ -784,7 +785,7 @@ function traceMarks(root, marks, spec, move) {
     mark.setAttribute('role', 'button');
     mark.setAttribute('tabindex', i ? '-1' : '0');
     mark.setAttribute('aria-label', `${mark.dataset.tip}. Show the rows behind this number.`);
-    mark.addEventListener('click', () => trace(spec(mark)));
+    mark.addEventListener('click', () => trace(spec(mark), mark));
     mark.addEventListener('keydown', e => {
       const action = actionFor(i, mark, e.key);
       if (!action) return;

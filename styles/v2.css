@@ -226,6 +226,12 @@
   padding: 2px 4px; margin-right: -4px; border-radius: 5px; font-size: 11px; line-height: 1; color: var(--muted);
 }
 .range-label.is-quiet { opacity: 0; }
+/* Labels are closer together than they are tall. A printed label lies over the hidden ones
+   around it, so a click on "Dec" opens December and not the invisible "Jan" under the pointer;
+   the label of the month being pointed at or focused lies over both. The list item is what
+   stacks: its transform makes it a stacking context of its own. */
+.range-month.is-printed { z-index: 1; }
+.range-month.is-active, .range-month:focus-within { z-index: 2; }
 .range-label:hover, .range-label.is-active, .range-label:focus-visible {
   opacity: 1; position: relative; z-index: 1; color: var(--text); background: var(--surface);
 }

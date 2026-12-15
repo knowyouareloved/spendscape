@@ -19,7 +19,7 @@
 // only days 1 to 12 reads equally well as day/month and month/day. So reading is two steps:
 //   scan    text → ParsedFile: the shapes plus `evidence`, what this file's own rows prove
 //   resolve ParsedFile.resolve(hints) → FileResult under one reading of those four questions
-// A hint ({ dateOrder, yearPlace, decimal, signFromType }, e.g. from another export of the
+// A hint ({ dateOrder, yearPlace, decimal, signRule }, e.g. from another export of the
 // same account) is used ONLY where the file's own evidence does not decide; evidence in the
 // file always wins. With no evidence and no hint the defaults apply (day/month/year, year
 // last; "1,234" is a thousand; amounts as written) and format.notes says so in words.
@@ -34,8 +34,27 @@
 //
 // Only the delimiter sniffing is shared with v1.
 import { detectDelimiter } from '../csv.js';
-import { mapColumns, typeSign } from './columns.js';
-import { daysInMonth, daysFromCivil } from './calendar.js';
+import {
+  mapColumns, fold, typeSign, cardWord, isPaymentToCard, statusOf, isFlag,
+  CHARGE, PAID_BACK, PAYMENT_TO_CARD, PENDING, NOT_COMPLETED,
+} from './columns.js';
+import {
+  readDateCell, dayOfShape, fullYear, isCalendarDay, NO_DAY, ORDER_WORDS,
+  YEAR_FIRST, TWO_DIGIT_YEAR, SHORT_DATE, NAMED_MONTH, MONTH_WRITTEN_FIRST,
+} from './date-cell.js';
+import {
+  QUOTE, DOT, COMMA, MINUS, SPACE, LF, CR, BOM, NBSP, SLASH, DIGIT_0,
+  OK, MISSING, BAD, isBlank, allBlank, isDigit, pad2, quoted, detach,
+} from './text.js';
+import {
+  readAmountCell, centsOfShape, MAX_CENTS, TOO_LARGE,
+  LAST_IS_DOT, LAST_IS_COMMA, LAST_MASK, DECIMAL_OK, THOUSANDS_OK, NEGATIVE, PRESENT, SAYS_CREDIT, SAYS_DEBIT,
+} from './amount-cell.js';
+
+export { MAX_CENTS };
+// A row flag beside the date flags of date-cell.js: the money was read from the debit and
+// credit cells instead of the amount cell.
+const FROM_DEBIT_CREDIT = 8;
 
 /** Quarantine reason codes → the sentence shown to the user. */
 export const REASONS = {
@@ -48,82 +67,30 @@ export const REASONS = {
   missing_amount: 'The amount cell is empty.',
   bad_amount: 'The amount cell is not a number this file\'s format can read.',
   zero_amount: 'The amount is zero, so there is nothing to count.',
+  not_completed: 'The row is marked as declined, reverted, cancelled or failed, so no money moved.',
 };
 
-const QUOTE = 34, DOT = 46, COMMA = 44, MINUS = 45, PLUS = 43, SPACE = 32, TAB = 9;
-const LF = 10, CR = 13, BOM = 0xfeff, NBSP = 0xa0, NNBSP = 0x202f, APOSTROPHE = 39;
-const OPEN_PAREN = 40, CLOSE_PAREN = 41, SLASH = 47, LETTER_T = 84, DIGIT_0 = 48, DIGIT_9 = 57;
-const MIN_YEAR = 1900, MAX_YEAR = 2199;
-// A year written with two digits is read as the latest year with that ending that is not
-// after next year, and refused if that lands before this year: in 2026, "28" would be 1928,
-// and nobody has a bank export from 1928.
-const FIRST_SHORT_YEAR = 1970;
 // A file whose two-digit years cover more than this many years gets a note on its receipt.
 const SHORT_YEAR_SPAN = 5;
 // A file with at least this many rows and not one of them money out gets a note.
 const ROWS_BEFORE_NO_SPEND_NOTE = 5;
-// Largest amount accepted, in cents: 100,000,000,000.00. A Float64 holds integers exactly up
-// to 2^53 (about 9.007e15), so one row could be far larger and still be exact, but the totals
-// are sums: with this limit about 900 rows of the maximum size still add up exactly, and no
-// personal account comes near it. Anything above is quarantined as bad_amount.
-export const MAX_CENTS = 1e13;
-const TOO_LARGE = 'the amount is larger than 100,000,000,000.00, the most that is kept exact to the cent';
-
 // What scanning one physical line can end in.
 const CLOSED = 0, OPEN = 1, FAIL = 2;
-// What reading one cell can end in.
-const OK = 0, MISSING = 1, BAD = 2;
-// Row flags (Uint8 per row). Three describe the date as written: a four-digit first part; a
-// two-digit last part; two digits first and last ("26/01/05"), which is the only shape that
-// can also be year-month-day with a short year. The fourth says where the money was read:
-// from the debit and credit cells instead of the amount cell.
-const YEAR_FIRST = 1, TWO_DIGIT_YEAR = 2, SHORT_DATE = 4, FROM_DEBIT_CREDIT = 8;
-// Amount shape bits (Uint16 per cell): which separator came last, whether the cell is valid
-// with that separator read as a decimal mark / as a thousands separator, the sign, from
-// DECIMALS_SHIFT up four bits for the number of digits after the last separator, and above
-// them whether the cell itself says "CR".
-const LAST_IS_DOT = 1, LAST_IS_COMMA = 2, LAST_MASK = 3;
-const DECIMAL_OK = 4, THOUSANDS_OK = 8, NEGATIVE = 16, PRESENT = 32, DECIMALS_SHIFT = 6;
-const DECIMALS_MASK = 15, SAYS_CREDIT = 1 << 10;
-const NO_DAY = -1e9;
+// How the amount cells of a file are signed (the "sign rule"):
+//   WRITTEN  as written: a minus is money out
+//   TYPE     the amounts are unsigned and a column that says debit or credit gives the sign
+//   CARD     a card statement: an amount without a minus sign is a charge, so money out
+const WRITTEN = 'written', TYPE = 'type', CARD = 'card';
+// Which way one row goes under a sign rule (wayOf): out or in whatever its sign, as written,
+// the opposite of what is written, or refused for one of two reasons.
+const OUT = -1, IN = 1, AS_WRITTEN = 0, NEGATED = 2, NO_WORD = 3, TWO_SIGNS = 4;
+// A header is looked for on the first lines of a file, so that title lines above it
+// ("Account statement 2026") do not get the file refused.
+const HEADER_SEARCH_LINES = 10;
+// "Few rows are money out" is worth a note from this many rows on, when at most one row in
+// this many is money out: a card statement read as written looks like that.
+const ROWS_BEFORE_FEW_SPEND_NOTE = 10;
 
-const isBlank = s => s.length === 0 || s.trim() === '';
-const allBlank = cells => cells.every(isBlank);
-const isDigit = c => c >= DIGIT_0 && c <= DIGIT_9;
-const isDateSeparator = c => c === SLASH || c === MINUS || c === DOT || c === SPACE;
-const isSpace = c => c === SPACE || c === TAB || c === NBSP || c === NNBSP;
-// ASCII hyphen-minus, U+2212 minus, the dashes U+2010 to U+2015 (hyphen, figure dash, en dash,
-// em dash, horizontal bar) and the small and full-width hyphen-minus: all mean "negative".
-const isMinus = c => c === MINUS
-  || (c > 0x200f && (c === 0x2212 || c <= 0x2015 || c === 0xfe63 || c === 0xff0d));
-// Words allowed next to a number. Each is letters, a currency symbol, or letters on either
-// side of one symbol ("US$", "£DR"). The letters must be DR or CR (the sign), a currency
-// code, or, touching a symbol, a country prefix. Anything else is refused: "4.50 OUT" or
-// "4.50 DEB" may well be a sign, and a sign must not be dropped as decoration.
-const WORD_BY_NUMBER = /^(\p{L}*)(\p{Sc}?)(\p{L}*)$/u;
-const CURRENCY_CODES = new Set(('AED AFN ALL AMD ANG AOA ARS AUD AWG AZN BAM BBD BDT BGN BHD BIF BMD BND'
-  + ' BOB BRL BSD BTN BWP BYN BZD CAD CDF CHF CLP CNH CNY COP CRC CUP CVE CZK DJF DKK DOP DZD EGP ERN ETB'
-  + ' EUR FJD FKP GBP GEL GHS GIP GMD GNF GTQ GYD HKD HNL HRK HTG HUF IDR ILS INR IQD IRR ISK JMD JOD JPY'
-  + ' KES KGS KHR KMF KPW KRW KWD KYD KZT LAK LBP LKR LRD LSL LYD MAD MDL MGA MKD MMK MNT MOP MRU MUR MVR'
-  + ' MWK MXN MYR MZN NAD NGN NIO NOK NPR NZD OMR PAB PEN PGK PHP PKR PLN PYG QAR RMB RON RSD RUB RWF SAR'
-  + ' SBD SCR SDG SEK SGD SHP SLE SLL SOS SRD SSP STN SYP SZL THB TJS TMT TND TOP TRY TTD TWD TZS UAH UGX'
-  + ' USD UYU UZS VES VND VUV WST XAF XCD XOF XPF YER ZAR ZMW ZWL'
-  // written abbreviations that are not ISO codes
-  + ' KR DKR NKR SKR Z\u0141 ZL FR SFR RS RM RP K\u010c KC FT TL LEI DH').split(' '));
-const SYMBOL_PREFIXES = new Set('US CA AU NZ HK SG MX NT TT BZ RD EC A C R S U J Z'.split(' '));
-const IS_CURRENCY = 1, SAYS_DR = 2, SAYS_CR = 4;
-const SIGNS_AND_SPACES = /[\s\u00a0\u202f+\-\u2010-\u2015\u2212\ufe63\uff0d]+/;
-// What may follow the three numbers of a date: a time of day, with or without seconds,
-// AM/PM and a zone ("T10:00:00.000Z", " 10:00", " 9:05 pm", " 10:00:00 +01:00").
-const TIME_OF_DAY = new RegExp('^(?:T|[ \\t]+)\\d{1,2}:\\d{2}(?::\\d{2}(?:[.,]\\d{1,9})?)?'
-  + '(?:[ \\t]*[AaPp]\\.?[Mm]\\.?)?(?:[ \\t]*(?:[A-Z]{1,5}|[+-]\\d{2}(?::?\\d{2})?))?$');
-const pad2 = v => String(v).padStart(2, '0');
-/** A copy of a string that shares no memory with it. A slice of a long string keeps the
- *  whole string alive in V8, so anything cut from a file's text and kept is copied first. */
-const detach = text => text.split('').join('');
-const quoted = names => names.map(name => `"${name}"`);
-const isCalendarDay = (y, m, d) => y >= MIN_YEAR && y <= MAX_YEAR && m >= 1 && m <= 12 && d >= 1 && d <= daysInMonth(y, m);
-const ORDER_WORDS = { ymd: 'year-month-day', dmy: 'day/month/year', mdy: 'month/day/year' };
 
 /** A typed array of twice the length with the same contents. */
 const doubled = column => {
@@ -161,6 +128,8 @@ class FileParser {
     this.width = 0;              // number of header cells
     this.map = null;             // which column is which (mapColumns)
     this.error = null;
+    this.headerError = null;     // why the first line is not a header, while later lines are tried
+    this.linesTriedAsHeader = 0;
 
     // ---- candidate rows: accepted unless resolve() finds a reason. One slot per row in each
     // column; all columns grow together (growColumns).
@@ -180,12 +149,21 @@ class FileParser {
     this.creditMeta = null;
     this.descCode = new Uint32Array(this.capacity);        // index into descList
     this.rowLine = new Uint32Array(this.capacity);         // line number in the source text
-    // "Type" / "Dr/Cr" column, allocated only when the file has one beside an amount column:
-    // per row an index into typeTexts
+    // What the row itself says about its direction, beside its amount: per row an index into
+    // typeTexts. Allocated only when the file has something that can say it: "Type" / "Dr/Cr"
+    // and "Category" columns (signSources, best first), or "Debit" / "Credit" columns of ticks
+    // beside the amount column (hasFlagColumns).
     this.typeCode = null;
+    this.signSources = [];
+    this.hasFlagColumns = false;
     this.typeTexts = [];         // the distinct cell texts, as written
     this.typeSigns = [];         // -1 money out, 1 money in, 0 does not say; parallel to typeTexts
-    this.typeIndex = new Map();
+    this.typeCards = [];         // CHARGE, PAID_BACK, PAYMENT_TO_CARD or 0: a card statement's words
+    this.typeColumns = [];       // the column each text was read from
+    this.typeIndexes = [];       // per sign source: cell text → code
+    this.flagCodes = [-1, -1, -1];   // codes of "a tick under Debit", "no tick", "a tick under Credit"
+    this.statusIndex = new Map();    // cell text of the status column → COMPLETED ... NOT_COMPLETED
+    this.pendingRows = 0;        // accepted rows that the status column marks as pending
     // Raw line per candidate: resolve() may still have to quarantine it, and a quarantine
     // entry must show the original text. These are slices of the file's text, so they keep
     // it alive for as long as the parser (or a ParsedFile made from it) is held. Everything
@@ -200,6 +178,9 @@ class FileParser {
     this.otherDates = 0;
     this.firstPartOver12 = 0;    // among the other dates: the first part can only be a day
     this.secondPartOver12 = 0;
+    this.namedDayFirst = 0;      // "05 Jan 2026": the day stands before the month
+    this.namedMonthFirst = 0;    // "Jan 5, 2026"
+    this.shortDates = 0;         // dates with two digits first and last
     // among the other dates: a real date only with the year last / only with the year first
     this.yearLastOnly = 0;
     this.yearFirstOnly = 0;
@@ -219,14 +200,21 @@ class FileParser {
     // ---- outputs of dateShape() and amountShape(), which return only OK / MISSING / BAD
     this.shapePart1 = 0; this.shapePart2 = 0; this.shapePart3 = 0; this.shapeFlags = 0;
     this.shapeDigits = 0; this.shapeMeta = 0;
+    this.amountShapeOut = { digits: 0, meta: 0 };
+    this.dateShapeOut = { part1: 0, part2: 0, part3: 0, flags: 0 };
 
     // ---- set by end()
     this.evidence = null; this.defaults = null; this.why = null; this.needs = null;
     this.creditIsSigned = false;
     this.columnNote = '';        // what the columns and signs of this file leave to say
     this.rowsFromAmount = 0; this.rowsFromDebitCredit = 0;
-    this.rowsOutAsWritten = 0;   // candidate rows that are money out when read as written
-    this.rowsOutByType = 0;      // ... and when the type column gives the sign
+    this.rowsOutFromDebitCredit = 0;   // rows read from debit and credit cells that are money out
+    this.rowsOut = {};           // sign rule → candidate rows that are money out under it (rowsOutUnder)
+    this.paymentDescriptions = null;   // per description: 1 if it is a card's "payment received" line
+    this.signWordsName = '';     // the header(s) that say debit or credit, quoted for a note
+    this.cardWhy = '';           // what in this file shows that it is a card statement
+    this.cardAssumedWhy = '';    // ... or makes it likely, when nothing shows it
+    this.cardCandidate = false;  // may be read as a card statement on another file's word
     this.yearPlaceIsPlain = false;
   }
 
@@ -315,7 +303,7 @@ class FileParser {
     if (text.length === 0) return null;                       // blank line: not a row
     if (!this.headers) {
       if (isBlank(text)) return null;
-      this.delimiter = detectDelimiter(text).charCodeAt(0);
+      this.delimiter = sniffDelimiter(text);
       // a header is always one line, so an open quote simply ends with it
       if (this.scanLine(text, false) === OPEN) this.cells.push(this.cell);
       this.inQuote = false; this.cell = '';
@@ -420,51 +408,132 @@ class FileParser {
     return count;
   }
 
+  /** The cells of the line just scanned as the header row. If they do not name a date, a
+   *  description and an amount, the next line is tried, for a few lines: exports often put a
+   *  title above the header. A file with no such line is refused for what its first line lacks. */
   setHeader() {
     const headers = this.cells.map(header => detach(header.trim()));
     while (headers.length > 1 && headers[headers.length - 1] === '') headers.pop();
-    this.headers = headers;
-    this.width = headers.length;
+    this.linesTriedAsHeader++;
+    let map;
     try {
-      this.map = mapColumns(headers);
+      map = mapColumns(headers);
     } catch (e) {
-      this.error = new Error(`${e.message} The headers in ${this.name} are: ${quoted(headers).join(', ')}.`);
+      this.headerError ??= new Error(`${e.message} The headers in ${this.name} are: ${quoted(headers).join(', ')}.`);
+      if (this.linesTriedAsHeader === HEADER_SEARCH_LINES) this.error = this.headerError;
       return;
     }
-    if (this.map.debit !== -1 || this.map.credit !== -1) {
+    this.headers = headers;
+    this.width = headers.length;
+    this.map = map;
+    if (map.debit !== -1 || map.credit !== -1) {
       this.creditDigits = new Float64Array(this.capacity);
       this.creditMeta = new Uint16Array(this.capacity);
     }
-    if (this.map.types.length && this.map.amount !== -1) this.typeCode = new Uint32Array(this.capacity);
+    if (map.amount === -1) return;
+    const name = column => `"${headers[column]}"`;
+    this.signSources = [...map.types, ...map.categories];
+    this.hasFlagColumns = map.primary === 'amount' && (map.debit !== -1 || map.credit !== -1);
+    if (map.types.length) this.signWordsName = name(map.types[0]);
+    else if (this.hasFlagColumns) {
+      this.signWordsName = [map.debit, map.credit].filter(column => column !== -1).map(name).join(' and ');
+    }
+    if (this.signSources.length || this.hasFlagColumns) {
+      this.typeCode = new Uint32Array(this.capacity);
+      this.typeIndexes = this.signSources.map(() => new Map());
+    }
   }
 
   quarantine(line, raw, reason, detail) {
     this.quarantined.push({ line, raw: detach(raw), reason, detail: detach(detail) });
   }
 
-  /** The code of a cell of a type column: an index into typeTexts and typeSigns. */
-  typeCodeOf(cell) {
-    let code = this.typeIndex.get(cell);
+  /** A new code for something a row can say about its direction. */
+  newTypeCode(text, sign, card, column) {
+    this.typeTexts.push(text); this.typeSigns.push(sign);
+    this.typeCards.push(card); this.typeColumns.push(column);
+    return this.typeTexts.length - 1;
+  }
+
+  /** The code of a cell of the k-th sign source: an index into typeTexts and its parallels. */
+  typeCodeOf(k, cell) {
+    const index = this.typeIndexes[k];
+    let code = index.get(cell);
     if (code === undefined) {
-      code = this.typeTexts.length;
-      this.typeTexts.push(detach(cell.trim()));
-      this.typeSigns.push(typeSign(cell));
-      this.typeIndex.set(cell, code);
+      // only a column that exists to say it may say debit or credit: a "Category" column
+      // holds "Deposit" and "Credit" as kinds of spending too, and files a refund under
+      // "Purchases"; what it can say is that a row is a payment or a refund
+      const fromTypeColumn = k < this.map.types.length;
+      const sign = fromTypeColumn ? typeSign(cell) : 0;
+      let card = cardWord(cell);
+      if (!fromTypeColumn && card === CHARGE) card = 0;
+      code = this.newTypeCode(detach(cell.trim()), sign, card, this.signSources[k]);
+      index.set(cell, code);
+    }
+    return code;
+  }
+
+  /** The code of a tick under "Debit" (-1) or "Credit" (1), or of no tick at all (0). */
+  flagCodeOf(sign) {
+    let code = this.flagCodes[sign + 1];
+    if (code === -1) {
+      const column = sign === 1 ? this.map.credit : this.map.debit;
+      const text = sign === 0 ? '' : `a tick under "${this.headers[column]}"`;
+      code = this.flagCodes[sign + 1] = this.newTypeCode(text, sign, 0, column);
     }
     return code;
   }
 
   /** The type code of the record in `cells`: of the first type column that says debit or
-   *  credit on this row, or of the best-named one if none does. */
+   *  credit on this row; failing that of a tick under "Debit" or "Credit"; failing that of
+   *  the first column that says a card statement's word; or of the best-named one if none
+   *  says anything. Looks at this row only, like everything that is decided per row. */
   typeCodeOfRow(cells) {
-    const types = this.map.types;
-    const first = this.typeCodeOf(cells[types[0]]);
-    if (types.length === 1 || this.typeSigns[first] !== 0) return first;
-    for (let k = 1; k < types.length; k++) {
-      const code = this.typeCodeOf(cells[types[k]]);
+    const sources = this.signSources;
+    let first = -1, cardWordCode = -1;
+    for (let k = 0; k < sources.length; k++) {
+      const code = this.typeCodeOf(k, cells[sources[k]]);
       if (this.typeSigns[code] !== 0) return code;
+      if (k === 0) first = code;
+      if (cardWordCode === -1 && this.typeCards[code] !== 0) cardWordCode = code;
     }
-    return first;
+    if (this.hasFlagColumns) {
+      const map = this.map;
+      const debitTicked = map.debit !== -1 && isFlag(cells[map.debit]);
+      const creditTicked = map.credit !== -1 && isFlag(cells[map.credit]);
+      if (debitTicked !== creditTicked) return this.flagCodeOf(debitTicked ? -1 : 1);
+    }
+    if (cardWordCode !== -1) return cardWordCode;
+    return first !== -1 ? first : this.flagCodeOf(0);
+  }
+
+  /** COMPLETED, PENDING or NOT_COMPLETED: what the status cell of a row says. */
+  statusOfCell(cell) {
+    let status = this.statusIndex.get(cell);
+    if (status === undefined) this.statusIndex.set(cell, status = statusOf(cell));
+    return status;
+  }
+
+  fullYear(twoDigits) { return fullYear(twoDigits, this.pivotYear); }
+
+  dateShape(cell) {
+    const shape = this.dateShapeOut;
+    const read = readDateCell(cell, shape);
+    this.shapePart1 = shape.part1; this.shapePart2 = shape.part2; this.shapePart3 = shape.part3;
+    this.shapeFlags = shape.flags;
+    return read;
+  }
+
+  dayOf(i, dateOrder, shortYearFirst, reject) {
+    return dayOfShape(this.datePart1[i], this.datePart2[i], this.datePart3[i], this.rowFlags[i],
+      dateOrder, shortYearFirst, this.pivotYear, reject);
+  }
+
+  amountShape(cell) {
+    const shape = this.amountShapeOut;
+    const read = readAmountCell(cell, shape);
+    this.shapeDigits = shape.digits; this.shapeMeta = shape.meta;
+    return read;
   }
 
   /** Read one money cell and count what it looked like. */
@@ -483,6 +552,16 @@ class FileParser {
       if (allBlank(cells)) return;                            // ",,," or spaces only: a blank line
       return this.quarantine(no, raw, 'column_count', `expected ${this.width} columns, found ${found}`);
     }
+    // A row the bank marks as declined or reverted moved no money, whatever its other cells say.
+    let pending = false;
+    if (map.status !== -1) {
+      const status = this.statusOfCell(cells[map.status]);
+      if (status === NOT_COMPLETED) {
+        const detail = `the row is marked "${cells[map.status].trim()}" under "${this.headers[map.status]}"`;
+        return this.quarantine(no, raw, 'not_completed', detail);
+      }
+      pending = status === PENDING;
+    }
     const dateCell = cells[map.date];
     const dateRead = this.dateShape(dateCell);
     const part1 = this.shapePart1, part2 = this.shapePart2, part3 = this.shapePart3;
@@ -492,7 +571,7 @@ class FileParser {
     // otherwise the debit and credit cells. Which of the two comes first follows from the
     // header (map.primary), so the same row is read the same way in any slice of the file.
     let amountDigits = 0, amountMeta = 0, creditDigits = 0, creditMeta = 0;
-    let amountRead = MISSING, refused = null;
+    let amountRead = MISSING, refused = null, bothSides = false;
     if (map.amount !== -1 && map.primary === 'amount') {
       amountRead = this.moneyCell(cells, 'amount');
       amountDigits = this.shapeDigits; amountMeta = this.shapeMeta;
@@ -510,6 +589,7 @@ class FileParser {
         flags |= FROM_DEBIT_CREDIT;
         amountDigits = debitRead === OK ? debitDigits : 0; amountMeta = debitRead === OK ? debitMeta : 0;
         if (creditRead === OK) { creditDigits = this.shapeDigits; creditMeta = this.shapeMeta; }
+        bothSides = amountDigits !== 0 && creditDigits !== 0;
       }
     }
     if (refused) this.cellsRefused[refused]++;
@@ -524,7 +604,7 @@ class FileParser {
 
     if (dateRead === MISSING) return this.quarantine(no, raw, 'missing_date', '');
     if (dateRead === BAD) {
-      const detail = `"${dateCell.trim()}" is not day, month and year as numbers`;
+      const detail = `"${dateCell.trim()}" is not a day, a month and a year`;
       return this.quarantine(no, raw, 'bad_date', detail);
     }
     if (amountRead === MISSING) return this.quarantine(no, raw, 'missing_amount', '');
@@ -534,6 +614,14 @@ class FileParser {
       return this.quarantine(no, raw, 'bad_amount', `"${shown.join('" / "')}" is not a number`);
     }
     if (amountDigits === 0 && creditDigits === 0) return this.quarantine(no, raw, 'zero_amount', '');
+    if (bothSides) {
+      // An amount in both cells is not a movement in one direction: it may be a total line, a
+      // reversal or a mistake, and the difference of the two (what v1 loads) is none of them.
+      const under = column => `"${cells[column].trim()}" under "${this.headers[column]}"`;
+      const detail = `${under(map.debit)} and ${under(map.credit)}: the row does not say which way the money went`;
+      return this.quarantine(no, raw, 'bad_amount', detail);
+    }
+    if (pending) this.pendingRows++;
 
     if (this.count === this.capacity) this.growColumns();
     const at = this.count++;
@@ -579,18 +667,14 @@ class FileParser {
     if (this.typeCode) this.typeCode = doubled(this.typeCode);
   }
 
-  /** A two-digit year in full: the latest year with that ending that is not after next year
-   *  (in 2026, 27 is 2027 and 99 is 1999), or 0 if that is before FIRST_SHORT_YEAR. */
-  fullYear(twoDigits) {
-    const latest = this.pivotYear + 1;
-    let year = twoDigits + Math.floor(this.pivotYear / 100) * 100;
-    if (year > latest) year -= 100; else if (year + 100 <= latest) year += 100;
-    return year < FIRST_SHORT_YEAR ? 0 : year;
-  }
-
   /** Count what one date says about the file's date order and about where its year stands. */
   voteOnDate(part1, part2, part3, flags) {
     if (flags & YEAR_FIRST) { this.yearFirstDates++; return; }
+    if (flags & NAMED_MONTH) {
+      // the word settles this date; where it stands says how the file orders day and month
+      if (flags & MONTH_WRITTEN_FIRST) this.namedMonthFirst++; else this.namedDayFirst++;
+      return;
+    }
     this.otherDates++;
     if (part1 > 12) this.firstPartOver12++;
     if (part2 > 12) this.secondPartOver12++;
@@ -598,6 +682,7 @@ class FileParser {
     const readsYearLast = isCalendarDay(yearIfLast, part2, part1) || isCalendarDay(yearIfLast, part1, part2);
     let readsYearFirst = false;
     if (flags & SHORT_DATE) {
+      this.shortDates++;
       this.shortFirstParts[part1] = 1; this.shortLastParts[part3] = 1;
       readsYearFirst = isCalendarDay(this.fullYear(part1), part2, part3);
     }
@@ -620,165 +705,6 @@ class FileParser {
   }
 
   // ---- 3. cells ----------------------------------------------------------------------
-  /** Three numbers split by / - . or a space, with an optional time of day after them. The
-   *  order is not known yet, so only the parts are kept, in shapePart1..3 and shapeFlags. */
-  dateShape(cell) {
-    let i = 0, end = cell.length;
-    while (i < end && cell.charCodeAt(i) <= SPACE) i++;
-    while (end > i && cell.charCodeAt(end - 1) <= SPACE) end--;
-    if (i === end) return MISSING;
-    let part1 = 0, part2 = 0, part3 = 0, digits1 = 0, digits2 = 0, digits3 = 0, c;
-    while (i < end && isDigit(c = cell.charCodeAt(i))) { part1 = part1 * 10 + c - DIGIT_0; i++; digits1++; }
-    if (digits1 === 0 || digits1 > 4 || !isDateSeparator(cell.charCodeAt(i))) return BAD;
-    i++;
-    while (i < end && isDigit(c = cell.charCodeAt(i))) { part2 = part2 * 10 + c - DIGIT_0; i++; digits2++; }
-    if (digits2 === 0 || digits2 > 2 || !isDateSeparator(cell.charCodeAt(i))) return BAD;
-    i++;
-    while (i < end && isDigit(c = cell.charCodeAt(i))) { part3 = part3 * 10 + c - DIGIT_0; i++; digits3++; }
-    if (digits3 === 0 || digits3 > 4) return BAD;
-    // Only a time may follow. "05/01/2026 - 07/01/2026" is a period and "05/01/2026 x" is
-    // anyone's guess; neither is this row's date.
-    if (i < end && !TIME_OF_DAY.test(cell.slice(i, end))) return BAD;
-    let flags = 0;
-    if (digits1 === 4) {
-      if (digits3 > 2) return BAD;
-      flags = YEAR_FIRST;
-    } else if (digits1 > 2 || (digits3 !== 4 && digits3 !== 2)) {
-      return BAD;
-    } else if (digits3 === 2) {
-      flags = digits1 === 2 ? TWO_DIGIT_YEAR | SHORT_DATE : TWO_DIGIT_YEAR;
-    }
-    this.shapePart1 = part1; this.shapePart2 = part2; this.shapePart3 = part3;
-    this.shapeFlags = flags;
-    return OK;
-  }
-
-  /** Read an amount cell into shapeDigits (all its digits as one integer) and shapeMeta
-   *  (facts about its sign and separators). Accepts a sign in front or behind (ASCII or any
-   *  Unicode dash), (parentheses), DR / CR as the sign (DR = money out), a currency symbol
-   *  or code on either side, and spaces or apostrophes between groups of three digits.
-   *  Anything else is BAD, in particular text the parser cannot explain ("5%", "5 x",
-   *  "12abc34", "4.50 OUT"): a character that might be a sign must never be dropped as
-   *  decoration, which is what v1 does when it strips every non-numeric character. Two
-   *  statements about the sign are BAD too, "(-5.00)" included: some exports mean minus five
-   *  by it and some plus five. */
-  amountShape(cell) {
-    this.shapeDigits = 0; this.shapeMeta = 0;
-    let i = 0, end = cell.length;
-    while (i < end && (cell.charCodeAt(i) <= SPACE || isSpace(cell.charCodeAt(i)))) i++;
-    while (end > i && (cell.charCodeAt(end - 1) <= SPACE || isSpace(cell.charCodeAt(end - 1)))) end--;
-    if (i === end) return MISSING;
-    let negative = false;
-    let signs = 0;               // statements about the sign; more than one is a contradiction
-    let unexplained = 0;         // characters that are neither digits, signs, spaces nor separators
-    if (cell.charCodeAt(i) === OPEN_PAREN && cell.charCodeAt(end - 1) === CLOSE_PAREN) {
-      negative = true; signs = 1;
-      i++; end--;
-    }
-
-    // before the number: sign, currency
-    const prefixStart = i;
-    for (; i < end; i++) {
-      const c = cell.charCodeAt(i);
-      if (isDigit(c)) break;
-      // ".50" starts the number, but the dot of "Rs.500" does not
-      if ((c === DOT || c === COMMA) && isDigit(cell.charCodeAt(i + 1)) && unexplained === 0) break;
-      if (isMinus(c)) { negative = !negative; signs++; }
-      else if (c === PLUS) signs++;
-      else if (isSpace(c)) continue;
-      else if (c === DOT || c === COMMA || c === QUOTE || c === OPEN_PAREN || c === CLOSE_PAREN) return BAD;
-      else unexplained++;
-    }
-    if (i === end) return BAD;
-
-    // the number: digits, with dots and commas between them
-    const numberStart = i;
-    let digits = 0, digitCount = 0, leadingDigit = -1;
-    let last = 0;                // LAST_IS_DOT or LAST_IS_COMMA: the kind of the latest separator
-    let lastCount = 0;           // how many times that kind has appeared in a row
-    let earlierCount = 0;        // separators of the other kind before it
-    let kindChanges = 0;
-    let digitsSinceSeparator = 0, digitsBeforeFirst = 0;
-    let groupsOfThree = true;    // every group between two separators has three digits
-    let spaced = false;          // a space or apostrophe stands between digit groups
-    let digitsSinceSpace = 0;
-    for (; i < end; i++) {
-      const c = cell.charCodeAt(i);
-      if (isDigit(c)) {
-        if (leadingDigit === -1) leadingDigit = c - DIGIT_0;
-        digits = digits * 10 + (c - DIGIT_0);
-        digitCount++; digitsSinceSeparator++; digitsSinceSpace++;
-      } else if (c === DOT || c === COMMA) {
-        const kind = c === DOT ? LAST_IS_DOT : LAST_IS_COMMA;
-        if (last === 0) digitsBeforeFirst = digitsSinceSeparator;
-        else if (digitsSinceSeparator !== 3) groupsOfThree = false;
-        if (kind === last) lastCount++;
-        else {
-          if (last !== 0) { earlierCount += lastCount; kindChanges++; }
-          lastCount = 1; last = kind;
-        }
-        digitsSinceSeparator = 0;
-      } else if ((isSpace(c) || c === APOSTROPHE) && isDigit(cell.charCodeAt(i + 1))) {
-        // 1 234 or 1'234: one to three digits, then groups of three, all before any decimal
-        // mark. "12 34" is two numbers, not 1234.
-        if (last !== 0 || digitsSinceSpace < 1 || digitsSinceSpace > 3 || (spaced && digitsSinceSpace !== 3)) return BAD;
-        spaced = true; digitsSinceSpace = 0;
-      } else break;
-    }
-    const numberEnd = i;
-    if (spaced) {
-      // the spaces were the thousands separators, so a dot or comma can only be the decimal mark
-      const wholeDigits = last === 0 ? digitsSinceSpace : digitsSinceSpace - digitsSinceSeparator;
-      if (wholeDigits !== 3 || lastCount > 1 || earlierCount > 0) return BAD;
-    }
-
-    // after the number: sign, currency
-    for (; i < end; i++) {
-      const c = cell.charCodeAt(i);
-      if (isMinus(c)) { negative = !negative; signs++; }
-      else if (isSpace(c)) continue;
-      else if (isDigit(c) || c === DOT || c === COMMA || c === PLUS) return BAD;
-      else if (c === QUOTE || c === OPEN_PAREN || c === CLOSE_PAREN) return BAD;
-      else unexplained++;
-    }
-
-    let saysCredit = false;
-    if (unexplained > 0) {
-      // Whatever stands next to the number, signs and spaces aside, must be explained: at
-      // most one currency on each side, and DR or CR as the only statement about the sign.
-      for (const side of [cell.slice(prefixStart, numberStart), cell.slice(numberEnd, end)]) {
-        let currencies = 0;
-        for (const word of side.split(SIGNS_AND_SPACES)) {
-          if (word === '') continue;
-          const said = wordByNumber(word);
-          if (said === 0) return BAD;
-          if (said & IS_CURRENCY && ++currencies > 1) return BAD;
-          if (said & (SAYS_DR | SAYS_CR)) {
-            if (signs > 0) return BAD;
-            negative = (said & SAYS_DR) !== 0; saysCredit = !negative;
-            signs++;
-          }
-        }
-      }
-    }
-    if (signs > 1 || digitCount === 0 || digitCount > 15) return BAD;
-
-    let meta = PRESENT | (negative ? NEGATIVE : 0) | (saysCredit ? SAYS_CREDIT : 0);
-    if (last !== 0) {
-      const wellGrouped = digitsBeforeFirst >= 1 && digitsBeforeFirst <= 3 && groupsOfThree;
-      // valid if the last separator is the decimal mark: it appears once, after well-formed groups
-      const asDecimal = lastCount === 1 && kindChanges <= 1 && (earlierCount === 0 || wellGrouped);
-      // valid if it is a thousands separator: one kind only, groups of three, no leading zero
-      const asThousands = !spaced && earlierCount === 0 && wellGrouped && digitsSinceSeparator === 3
-        && leadingDigit !== 0;
-      if (!asDecimal && !asThousands) return BAD;
-      meta |= last | (asDecimal ? DECIMAL_OK : 0) | (asThousands ? THOUSANDS_OK : 0)
-        | (Math.min(digitsSinceSeparator, DECIMALS_MASK) << DECIMALS_SHIFT);
-    }
-    this.shapeDigits = digits; this.shapeMeta = meta;
-    return OK;
-  }
-
   // ---- 4. whole-file decisions --------------------------------------------------------
   /** No more text: flush the last line, settle open quotes, and work out what this file's
    *  own rows prove about its format. Throws if there is nothing to read. */
@@ -789,10 +715,10 @@ class FileParser {
     if (this.lineParts.length) this.endLine('', '');
     while (this.pending) this.drain(this.failPending('the quote is still open at the end of the file'));
     if (!this.error && !this.headers) {
-      this.error = new Error(`${this.name} is empty: there is no header row to read.`);
+      this.error = this.headerError ?? new Error(`${this.name} is empty: there is no header row to read.`);
     }
     if (this.error) throw this.error;
-    this.descIndex = null; this.typeIndex = null; this.cells = null;
+    this.descIndex = null; this.typeIndexes = null; this.statusIndex = null; this.cells = null;
     // Replayed lines are quarantined after later ones, so the list may be out of line order.
     const byLine = (a, b) => a.line - b.line;
     if (this.quarantined.some((q, k, list) => k > 0 && q.line < list[k - 1].line)) this.quarantined.sort(byLine);
@@ -805,14 +731,18 @@ class FileParser {
     // Date order. A four-digit first part means year-first. Otherwise a first part above 12
     // must be a day and a second part above 12 must be a day, and the majority wins. If no
     // part is above 12, or both sides tie, the rows of this file do not decide.
+    // A month written as a word says the same by where it stands: "05 Jan" is day first.
     const yearFirst = this.yearFirstDates > 0 && this.yearFirstDates >= this.otherDates;
+    const dayFirstVotes = this.firstPartOver12 + this.namedDayFirst;
+    const monthFirstVotes = this.secondPartOver12 + this.namedMonthFirst;
     let dateOrder = null;
     if (yearFirst) dateOrder = 'ymd';
-    else if (this.secondPartOver12 > this.firstPartOver12) dateOrder = 'mdy';
-    else if (this.firstPartOver12 > this.secondPartOver12) dateOrder = 'dmy';
+    else if (monthFirstVotes > dayFirstVotes) dateOrder = 'mdy';
+    else if (dayFirstVotes > monthFirstVotes) dateOrder = 'dmy';
     let dayMonthRows = 0, shortRows = 0;
     for (let i = 0; i < this.count; i++) {
-      if (!(this.rowFlags[i] & YEAR_FIRST)) dayMonthRows++;
+      // a date with a named month reads the same under every order: it asks for none
+      if (!(this.rowFlags[i] & (YEAR_FIRST | NAMED_MONTH))) dayMonthRows++;
       if (this.rowFlags[i] & SHORT_DATE) shortRows++;
     }
 
@@ -821,13 +751,21 @@ class FileParser {
     // two-digit year can stand for), and the majority of such dates wins. Likelihood is not
     // proof: a first part that takes fewer values than the last one looks like a year in
     // front, and the file is then read that way, but it stays undecided and says so.
-    let yearPlace = null;
-    if (!yearFirst && shortRows > 0) {
-      if (this.yearFirstOnly > this.yearLastOnly) yearPlace = 'first';
-      else if (this.yearLastOnly > this.yearFirstOnly) yearPlace = 'last';
-    }
+    //
+    // One kind of row must not count as such a proof. "15/01/28" in 2026 is a real date only
+    // year-first (2015), because 2028 is too far ahead; but a day/month/year file with one
+    // post-dated or mistyped row holds exactly that. The rest of the file tells the two
+    // apart: where the last part takes fewer values than the first (the usual picture of
+    // day/month/year: many days, one or two years) and most dates read with the year last,
+    // the few that do not are bad rows, not evidence, and are set aside when the file is read.
     const distinct = seen => seen.reduce((sum, flag) => sum + flag, 0);
     const firstParts = distinct(this.shortFirstParts), lastParts = distinct(this.shortLastParts);
+    const strayRowsOnly = lastParts < firstParts && this.yearFirstOnly * 2 <= this.shortDates;
+    let yearPlace = null;
+    if (!yearFirst && shortRows > 0) {
+      if (this.yearFirstOnly > this.yearLastOnly && !strayRowsOnly) yearPlace = 'first';
+      else if (this.yearLastOnly > this.yearFirstOnly) yearPlace = 'last';
+    }
     const looksYearFirst = !yearFirst && firstParts < lastParts;
     // the usual picture of a day/month/year file: not worth a note
     this.yearPlaceIsPlain = lastParts < firstParts;
@@ -846,20 +784,21 @@ class FileParser {
     const onlyDotsBeforeThreeDigits = !voted && this.ambiguousDot > this.ambiguousComma;
 
     this.noteColumns();
-    const signFromType = this.signEvidence();
+    const signRule = this.signEvidence();
 
     // A file that has not settled where its year stands proves nothing about day and month
     // to anybody else, and "year first" answers the day/month question for itself.
     const provenOrder = yearPlace === 'first' ? 'ymd' : yearPlaceOpen ? null : dateOrder;
-    this.evidence = { dateOrder: provenOrder, yearPlace, decimal, signFromType };
+    this.evidence = { dateOrder: provenOrder, yearPlace, decimal, signRule };
     this.ownDateOrder = dateOrder;
     this.defaults = {
       dateOrder: yearFirst ? 'ymd' : 'dmy',
       yearPlace: looksYearFirst ? 'first' : 'last',
       decimal: onlyDotsBeforeThreeDigits ? ',' : '.',
+      signRule: this.cardAssumedWhy ? CARD : WRITTEN,
     };
     this.why = {
-      dateOrder: this.firstPartOver12 + this.secondPartOver12 > 0
+      dateOrder: dayFirstVotes + monthFirstVotes > 0
         ? 'the dates in this file point both ways'
         : 'no date in this file has a day above 12',
       yearPlace: this.yearFirstOnly + this.yearLastOnly > 0
@@ -875,7 +814,9 @@ class FileParser {
       dateOrder: dateOrder === null && dayMonthRows > 0,
       yearPlace: yearPlaceOpen,
       decimal: decimal === null && (voted || ambiguous),
-      signFromType: this.typeCode !== null && signFromType === null && this.rowsFromAmount > 0,
+      // the words of a column can only be borrowed by a file that has the column; "this is a
+      // card statement" only by a file that looks like one (see signEvidence)
+      signRule: signRule === null && this.rowsFromAmount > 0 && (this.signWordsName !== '' || this.cardCandidate),
     };
   }
 
@@ -900,45 +841,95 @@ class FileParser {
       this.addNote(`amounts were read from ${name(map.amount)}; ${name(map.amounts[1])} holds other numbers `
         + `on ${this.otherAmountDiffers} rows`);
     }
+    if (this.pendingRows > 0) {
+      const rows = this.pendingRows === 1 ? '1 row is' : `${this.pendingRows} rows are`;
+      this.addNote(`${rows} marked pending under ${name(map.status)} and loaded like the others; `
+        + 'a later export may show them again with another date or amount');
+    }
+    const linesAbove = this.linesTriedAsHeader - 1;
+    if (linesAbove > 0) {
+      this.addNote(`${linesAbove === 1 ? '1 line' : `${linesAbove} lines`} of text above the header row `
+        + `${linesAbove === 1 ? 'was' : 'were'} not read as rows`);
+    }
   }
 
   addNote(text) { this.columnNote = this.columnNote ? `${this.columnNote}; ${text}` : text; }
 
   /**
-   * What the signs written in this file say about how to read them. Returns the evidence on
-   * the "Type" column: true (it gives the sign), false (amounts are signed as written), or
-   * null when no row says debit, or there is no such column. Also notes the readings that
-   * are a choice, in columnNote, and counts the rows that are money out either way.
+   * What this file's own rows prove about its sign rule: WRITTEN, TYPE, CARD, or null when
+   * they prove nothing. Also notes the readings that are a choice, in columnNote, and works
+   * out what the file may borrow or assume when its rows prove nothing.
    *
-   * Type column. It carries the sign only when the file itself shows that debits are written
-   * without a minus: a DEBIT row with an unsigned amount, and no DEBIT row with a minus. Then
-   * DEBIT rows are money out, CREDIT rows money in, and a row whose type cell says neither,
-   * or whose amount has a sign of its own, is quarantined (resolve). Rows read from debit and
-   * credit cells have their direction already and are left alone.
+   * Rows read from debit and credit cells have their direction already. A debit cell is money
+   * out however it is signed ("4.50" and "-4.50" are both seen in real exports); only a debit
+   * cell that says CR is refused. A credit cell is read as written: positive is money in, and
+   * a minus in it is money out, whether it is a reversed credit or a signed amount column
+   * under a header like "Paid In". Neither rule depends on the other rows.
    *
-   * Debit and credit columns. A debit cell is money out however it is signed ("4.50" and
-   * "-4.50" are both seen in real exports); only a debit cell that says CR is refused. A
-   * credit cell is read as written: positive is money in, and a minus in it is money out,
-   * whether it is a reversed credit or a signed amount column under a header like "Paid In".
-   * Neither rule depends on the other rows, so a slice of an export reads like the whole.
+   * Rows read from the amount cell. What can show how they are signed, strongest first:
+   *   1. A row that a column calls a debit (DEBIT, DR, a tick under "Debit") or a charge
+   *      (Purchase, Sale) and whose amount has a minus: amounts are signed, WRITTEN.
+   *   2. A charge without a minus: CARD.
+   *   3. A debit without a minus: TYPE. Then DEBIT rows are money out, CREDIT rows money in,
+   *      and a row whose type cell says neither, or whose amount has a sign of its own, is
+   *      quarantined (wayOf). A debit is money out under every rule, so a file that writes
+   *      its debits both with and without a minus (case 1) still loads them all as money out.
+   *   4. A payment received by a card ("PAYMENT - THANK YOU", a "Payments and Credits"
+   *      category) with a minus: CARD. Without a minus, next to other amounts that have one:
+   *      WRITTEN.
+   *   5. Credits marked CR, no debit marked DR, and no other amount with a sign: CARD.
+   *   6. The headers of a card export that is known to write its charges unsigned: CARD.
+   * Each is a fact about rows that are there, never about rows that are missing, so a slice
+   * of an export cannot prove the opposite of what the whole export proves.
+   *
+   * A file that proves nothing may still look like a card statement: every amount unsigned
+   * and a few of the rows payments received. That is a likelihood, not a proof: the file is
+   * read as one (cardAssumedWhy), says so, lends nothing and yields to any file that proves
+   * otherwise. And CARD is borrowed only by a file that could be a card statement
+   * (cardCandidate): at most half of its amounts have a minus that no word of the row
+   * explains as a payment, a refund or a credit. A current account, where most rows are
+   * money out, is therefore not turned upside down by a card export that happens to share
+   * its header row.
    */
   signEvidence() {
     const count = this.count, map = this.map, headers = this.headers;
+    this.paymentDescriptions = Uint8Array.from(this.descList, description => (isPaymentToCard(description) ? 1 : 0));
     let debitsUnsigned = 0, debitsSigned = 0, creditsSigned = 0;
-    let typedDebitsUnsigned = 0, typedDebitsSigned = 0;
+    // among the rows read from the amount cell
+    let withMinus = 0, withoutMinus = 0;
+    let debitWordSigned = 0, debitWordUnsigned = 0, chargeSigned = 0, chargeUnsigned = 0;
+    let paymentsSigned = 0, paymentsUnsigned = 0, othersSigned = 0, unexplainedMinus = 0;
+    let markedCredit = 0, markedDebit = 0, plainSigned = 0, plainUnsigned = 0;
+    let debitWordCode = -1, chargeCode = -1;
     for (let i = 0; i < count; i++) {
       const meta = this.amountMeta[i];
       if (this.rowFlags[i] & FROM_DEBIT_CREDIT) {
         const creditIsMinus = (this.creditMeta[i] & NEGATIVE) !== 0;
         if (meta & PRESENT) { if (meta & NEGATIVE) debitsSigned++; else debitsUnsigned++; }
         if (creditIsMinus) creditsSigned++;
-        if (meta & PRESENT || creditIsMinus) { this.rowsOutAsWritten++; this.rowsOutByType++; }
+        if (meta & PRESENT || creditIsMinus) this.rowsOutFromDebitCredit++;
         continue;
       }
-      if (meta & NEGATIVE) this.rowsOutAsWritten++;
-      if (!this.typeCode || this.typeSigns[this.typeCode[i]] !== -1) continue;
-      this.rowsOutByType++;
-      if (meta & NEGATIVE) typedDebitsSigned++; else typedDebitsUnsigned++;
+      const minus = (meta & NEGATIVE) !== 0;
+      if (minus) withMinus++; else withoutMinus++;
+      if (meta & SAYS_CREDIT) markedCredit++;
+      else if (meta & SAYS_DEBIT) markedDebit++;
+      else if (minus) plainSigned++; else plainUnsigned++;
+      const code = this.typeCode ? this.typeCode[i] : -1;
+      const sign = code === -1 ? 0 : this.typeSigns[code], card = code === -1 ? 0 : this.typeCards[code];
+      if (sign === -1) {
+        if (minus) debitWordSigned++; else debitWordUnsigned++;
+        debitWordCode = code;
+      } else if (sign === 0 && card === CHARGE) {
+        if (minus) chargeSigned++; else chargeUnsigned++;
+        chargeCode = code;
+      }
+      if (card === PAYMENT_TO_CARD || this.paymentDescriptions[this.descCode[i]] === 1) {
+        if (minus) paymentsSigned++; else paymentsUnsigned++;
+      } else if (minus) {
+        othersSigned++;
+        if (sign !== 1 && card !== PAID_BACK) unexplainedMinus++;
+      }
     }
     if (debitsSigned > 0 && debitsUnsigned > 0) {
       this.addNote(`"${headers[map.debit]}" holds amounts with and without a minus sign; `
@@ -949,18 +940,81 @@ class FileParser {
       if (map.debit === -1 && map.amount === -1) this.creditIsSigned = true;
       else this.addNote(`"${headers[map.credit]}" holds amounts with a minus sign; they were read as money out`);
     }
-
-    if (!this.typeCode) return null;
-    if (typedDebitsUnsigned > 0 && typedDebitsSigned > 0) {
-      this.addNote(`"${headers[map.types[0]]}" says debit on rows with and without a minus sign, `
-        + 'so amounts were read as written');
+    if (debitWordUnsigned > 0 && debitWordSigned > 0) {
+      this.addNote(`"${headers[this.typeColumns[debitWordCode]]}" says debit on rows with and without a minus sign; `
+        + 'all were read as money out');
     }
-    if (typedDebitsUnsigned + typedDebitsSigned === 0) return null;
-    return typedDebitsSigned === 0;
+    this.cardCandidate = this.rowsFromAmount > 0 && unexplainedMinus * 2 <= this.rowsFromAmount;
+
+    if (debitWordSigned > 0 || chargeSigned > 0) return WRITTEN;
+    if (chargeUnsigned > 0) {
+      this.cardWhy = `"${headers[this.typeColumns[chargeCode]]}" says "${this.typeTexts[chargeCode]}" `
+        + 'on amounts without a minus sign';
+      return CARD;
+    }
+    if (debitWordUnsigned > 0) return TYPE;
+    if (paymentsSigned > 0 && paymentsUnsigned === 0) {
+      this.cardWhy = 'payments to the card are written with a minus sign';
+      return CARD;
+    }
+    if (paymentsUnsigned > 0 && paymentsSigned === 0 && othersSigned > 0) return WRITTEN;
+    if (markedCredit > 0 && markedDebit === 0 && plainUnsigned > 0 && plainSigned === 0) {
+      this.cardWhy = 'credits are marked CR and no other amount has a sign';
+      return CARD;
+    }
+    if (map.card && this.rowsFromAmount > 0) {
+      this.cardWhy = `the headers are those of ${/^[AEIOU]/.test(map.card) ? 'an' : 'a'} ${map.card} export`;
+      return CARD;
+    }
+    if (withMinus === 0 && paymentsUnsigned > 0 && paymentsUnsigned * 2 < withoutMinus) {
+      this.cardAssumedWhy = `no amount has a minus sign and ${paymentsUnsigned} of the ${withoutMinus} rows `
+        + `${paymentsUnsigned === 1 ? 'is a payment' : 'are payments'} to the card`;
+    }
+    return null;
   }
 
   /**
-   * How this file is read under `hints`: { dateOrder, shortYearFirst, decimal, signFromType,
+   * Which way candidate row i goes under a sign rule, for a row read from the amount cell:
+   * OUT or IN whatever its own sign, AS_WRITTEN, NEGATED, or refused (NO_WORD, TWO_SIGNS).
+   * A column that calls the row a debit makes it money out under every rule.
+   */
+  wayOf(i, signRule) {
+    const meta = this.amountMeta[i];
+    const code = this.typeCode ? this.typeCode[i] : -1;
+    const sign = code === -1 ? 0 : this.typeSigns[code];
+    if (signRule === WRITTEN) return sign === -1 ? OUT : AS_WRITTEN;
+    if (signRule === TYPE) {
+      if (sign === 0) return NO_WORD;
+      return meta & NEGATIVE ? TWO_SIGNS : sign;
+    }
+    // A card statement. What the row says in letters or words comes first: CR or DR in the
+    // cell, debit or credit in a column, purchase or payment, a payment by its description.
+    // Every other amount is a charge when it has no minus and a credit when it has one.
+    if (meta & SAYS_CREDIT) return IN;
+    if (meta & SAYS_DEBIT) return OUT;
+    if (sign !== 0) return sign;
+    const card = code === -1 ? 0 : this.typeCards[code];
+    if (card === CHARGE) return OUT;
+    if (card !== 0 || this.paymentDescriptions[this.descCode[i]] === 1) return IN;
+    return NEGATED;
+  }
+
+  /** How many candidate rows are money out under a sign rule (counted once per rule). */
+  rowsOutUnder(signRule) {
+    let rowsOut = this.rowsOut[signRule];
+    if (rowsOut !== undefined) return rowsOut;
+    rowsOut = this.rowsOutFromDebitCredit;
+    for (let i = 0; i < this.count; i++) {
+      if (this.rowFlags[i] & FROM_DEBIT_CREDIT) continue;
+      const way = this.wayOf(i, signRule);
+      const minus = (this.amountMeta[i] & NEGATIVE) !== 0;
+      if (way === OUT || (way === AS_WRITTEN && minus) || (way === NEGATED && !minus)) rowsOut++;
+    }
+    return this.rowsOut[signRule] = rowsOut;
+  }
+
+  /**
+   * How this file is read under `hints`: { dateOrder, shortYearFirst, decimal, signRule,
    * notes }. dateOrder is 'ymd', 'dmy' or 'mdy'; shortYearFirst says that 'ymd' also covers
    * dates with a two-digit year ("26/01/05"). The file's own evidence comes first, then the
    * hint, then the default; `notes` says in words what was borrowed or assumed. Cheap (no
@@ -1009,26 +1063,43 @@ class FileParser {
         : `decimal mark assumed "${decimal}" (${example}): ${why.decimal}${hints?.decimalConflict ? disagree : ''}`);
     }
 
-    let signFromType = evidence.signFromType === true;
-    if (needs.signFromType) {
-      const header = this.headers[this.map.types[0]];
-      if (hints?.signFromType === true) {
-        signFromType = true;
-        const lender = hints.signFromTypeFrom || 'another file';
-        notes.push(`amounts take their sign from "${header}" as in ${lender}: no row of this file says debit`);
-      } else if (hints?.signFromTypeConflict) {
+    let signRule = evidence.signRule ?? defaults.signRule;
+    const asCard = 'read as a card statement: an amount without a minus sign is money out';
+    if (needs.signRule) {
+      // a hint counts only if this file can follow it: see signEvidence
+      const hint = hints?.signRule;
+      const hinted = hint === WRITTEN || (hint === TYPE && this.signWordsName !== '')
+        || (hint === CARD && this.cardCandidate);
+      const lender = hints?.signRuleFrom || 'another file';
+      if (hinted) signRule = hint;
+      if (hinted && hint === TYPE) {
+        notes.push(`amounts take their sign from ${this.signWordsName} as in ${lender}: no row of this file says debit`);
+      } else if (hinted && hint === CARD) {
+        notes.push(`${asCard}, as in ${lender}`);
+      } else if (signRule === CARD) {
+        notes.push(`assumed to be a card statement, so an amount without a minus sign was read as money out: `
+          + `${this.cardAssumedWhy}${hints?.signRuleConflict ? disagree : ''}`);
+      } else if (!hinted && hints?.signRuleConflict) {
         notes.push('amounts read as written: the other files with these headers disagree on '
-          + `whether "${header}" gives the sign`);
+          + (this.signWordsName !== '' ? `whether ${this.signWordsName} gives the sign` : 'how amounts are signed'));
       }
+    } else if (signRule === CARD) {
+      notes.push(`${asCard} (${this.cardWhy})`);
     }
 
     if (this.columnNote) notes.push(this.columnNote);
-    const rowsOut = signFromType ? this.rowsOutByType : this.rowsOutAsWritten;
-    if (rowsOut === 0 && this.count >= ROWS_BEFORE_NO_SPEND_NOTE) {
-      notes.push('no row of this file was read as money out: if it is a card statement that writes '
-        + 'charges without a minus sign, they are counted as income here');
+    // A card statement that could not be recognised as one loads its charges as income. The
+    // file cannot say so itself, but it shows: no money out at all, or hardly any.
+    if (signRule !== CARD && this.count >= ROWS_BEFORE_NO_SPEND_NOTE) {
+      const rowsOut = this.rowsOutUnder(signRule);
+      const ifCard = 'if it is a card statement that writes charges without a minus sign, they are counted as income here';
+      if (rowsOut === 0) notes.push(`no row of this file was read as money out: ${ifCard}`);
+      else if (signRule === WRITTEN && rowsOut * ROWS_BEFORE_FEW_SPEND_NOTE <= this.count) {
+        notes.push(`only ${rowsOut} of the ${this.count} rows of this file ${rowsOut === 1 ? 'was' : 'were'} `
+          + `read as money out: ${ifCard}`);
+      }
     }
-    return { dateOrder, shortYearFirst, decimal, signFromType, notes };
+    return { dateOrder, shortYearFirst, decimal, signRule, notes };
   }
 
   /** [first, last] year of the file's two-digit years under a reading, if they cover more
@@ -1049,12 +1120,12 @@ class FileParser {
    * The FileResult under this file's own evidence, falling back to `hints` and then to the
    * defaults (see reading). Reads only the stored shapes, so it can be called again with
    * other hints. hints: { dateOrder: 'dmy'|'mdy', yearPlace: 'first'|'last',
-   * decimal: '.'|',', signFromType: boolean, and for the notes dateOrderFrom / yearPlaceFrom /
-   * decimalFrom / signFromTypeFrom (who the hint came from) and dateOrderConflict /
-   * yearPlaceConflict / decimalConflict / signFromTypeConflict (other files disagree) }.
+   * decimal: '.'|',', signRule: 'written'|'type'|'card', and for the notes dateOrderFrom /
+   * yearPlaceFrom / decimalFrom / signRuleFrom (who the hint came from) and dateOrderConflict /
+   * yearPlaceConflict / decimalConflict / signRuleConflict (other files disagree) }.
    */
   resolve(hints) {
-    const { dateOrder, shortYearFirst, decimal, signFromType, notes } = this.reading(hints);
+    const { dateOrder, shortYearFirst, decimal, signRule, notes } = this.reading(hints);
     const decimalKind = decimal === '.' ? LAST_IS_DOT : LAST_IS_COMMA;
     const count = this.count;
     const day = new Int32Array(count), cents = new Float64Array(count);
@@ -1069,7 +1140,7 @@ class FileParser {
     for (; i < count; i++) {
       const dayNumber = this.dayOf(i, dateOrder, shortYearFirst, reject);
       if (dayNumber === NO_DAY) continue;
-      const amount = this.centsOf(i, decimalKind, decimal, signFromType, reject);
+      const amount = this.centsOf(i, decimalKind, decimal, signRule, reject);
       if (Number.isNaN(amount)) continue;                     // rejected
       let code = newCode[this.descCode[i]];
       if (code === -1) {
@@ -1083,7 +1154,7 @@ class FileParser {
     if (rejected.length) quarantined = quarantined.concat(rejected).sort((a, b) => a.line - b.line);
 
     let layout = 'amount';
-    if (signFromType) layout = 'amount-type';
+    if (signRule === TYPE) layout = 'amount-type';
     else if (this.map.amount === -1 ? !this.creditIsSigned : this.rowsFromDebitCredit > this.rowsFromAmount) {
       layout = 'debit-credit';
     }
@@ -1109,55 +1180,12 @@ class FileParser {
     };
   }
 
-  /** Days since 1970 of candidate row i under a date order, or NO_DAY after rejecting it. */
-  dayOf(i, dateOrder, shortYearFirst, reject) {
-    const words = ORDER_WORDS[dateOrder];
-    const flags = this.rowFlags[i];
-    // a two-digit year stands first only in a short date, and only if the file is read so
-    const yearFirst = (flags & YEAR_FIRST) !== 0 || (shortYearFirst && (flags & SHORT_DATE) !== 0);
-    if (yearFirst !== (dateOrder === 'ymd')) {
-      reject('bad_date', `the rest of this file writes dates ${words}`);
-      return NO_DAY;
-    }
-    let year, month, dayOfMonth;
-    if (dateOrder === 'ymd') {
-      year = this.datePart1[i]; month = this.datePart2[i]; dayOfMonth = this.datePart3[i];
-    } else if (dateOrder === 'mdy') {
-      month = this.datePart1[i]; dayOfMonth = this.datePart2[i]; year = this.datePart3[i];
-    } else {
-      dayOfMonth = this.datePart1[i]; month = this.datePart2[i]; year = this.datePart3[i];
-    }
-    if (!(flags & YEAR_FIRST) && flags & TWO_DIGIT_YEAR) {
-      const written = year;
-      year = this.fullYear(written);
-      if (year === 0) {
-        reject('bad_date', `the two-digit year "${pad2(written)}" is more than a year ahead, and `
-          + `19${pad2(written)} is too long ago for a two-digit year: write the year in full`);
-        return NO_DAY;
-      }
-    }
-    if (year < MIN_YEAR || year > MAX_YEAR) {
-      reject('bad_date', `year ${year} is outside ${MIN_YEAR}–${MAX_YEAR}`);
-      return NO_DAY;
-    }
-    if (month < 1 || month > 12) {
-      reject('impossible_date', `there is no month ${month} (dates in this file are ${words})`);
-      return NO_DAY;
-    }
-    const days = daysInMonth(year, month);
-    if (dayOfMonth < 1 || dayOfMonth > days) {
-      reject('impossible_date', `${year}-${pad2(month)} has ${days} days, not ${dayOfMonth}`);
-      return NO_DAY;
-    }
-    return daysFromCivil(year, month, dayOfMonth);
-  }
-
   /** Integer cents of candidate row i (negative = money out), or NaN after rejecting it. */
-  centsOf(i, decimalKind, decimal, signFromType, reject) {
+  centsOf(i, decimalKind, decimal, signRule, reject) {
     const fromDebitCredit = (this.rowFlags[i] & FROM_DEBIT_CREDIT) !== 0;
     const meta = this.amountMeta[i];
-    let amount = shapeCents(this.amountDigits[i], meta, decimalKind);
-    const credit = fromDebitCredit ? shapeCents(this.creditDigits[i], this.creditMeta[i], decimalKind) : 0;
+    let amount = centsOfShape(this.amountDigits[i], meta, decimalKind);
+    const credit = fromDebitCredit ? centsOfShape(this.creditDigits[i], this.creditMeta[i], decimalKind) : 0;
     if (Number.isNaN(amount) || Number.isNaN(credit)) {
       reject('bad_amount', `the separators do not fit this file's number format (decimal mark "${decimal}")`);
       return NaN;
@@ -1174,20 +1202,20 @@ class FileParser {
         return NaN;
       }
       amount = credit - Math.abs(amount);
-    } else if (signFromType) {
-      const type = this.typeCode[i], sign = this.typeSigns[type];
-      const header = this.headers[this.map.types[0]];
-      if (sign === 0) {
-        reject('bad_amount', `the amounts in this file take their sign from "${header}", `
-          + `and "${this.typeTexts[type]}" does not say money in or money out`);
+    } else if (signRule !== WRITTEN || this.typeCode) {
+      const way = this.wayOf(i, signRule);
+      if (way === OUT) amount = -Math.abs(amount);
+      else if (way === IN) amount = Math.abs(amount);
+      else if (way === NEGATED) amount = -amount;
+      else if (way === NO_WORD) {
+        reject('bad_amount', `the amounts in this file take their sign from ${this.signWordsName}, `
+          + `and "${this.typeTexts[this.typeCode[i]]}" does not say money in or money out`);
         return NaN;
-      }
-      if (meta & NEGATIVE) {
-        reject('bad_amount', `the amount has a minus sign although "${header}" already says `
+      } else if (way === TWO_SIGNS) {
+        reject('bad_amount', `the amount has a minus sign although ${this.signWordsName} already says `
           + 'which way the money went');
         return NaN;
       }
-      amount = sign * Math.abs(amount);
     }
     if (amount === 0) {                                       // a debit and a credit that cancel
       reject('zero_amount', '');
@@ -1209,51 +1237,12 @@ class FileParser {
   }
 }
 
-/** What one word beside a number says: IS_CURRENCY, SAYS_DR, SAYS_CR, two of them ("\u00a3DR"),
- *  or 0 for a word that is neither. */
-function wordByNumber(word) {
-  const parts = WORD_BY_NUMBER.exec(word);
-  if (!parts) return 0;
-  const symbol = parts[2];
-  let said = symbol ? IS_CURRENCY : 0;
-  for (const letters of [parts[1], parts[3]]) {
-    if (letters === '') continue;
-    const upper = letters.toUpperCase();
-    if (upper === 'DR' || upper === 'CR') {
-      if (said & (SAYS_DR | SAYS_CR)) return 0;
-      said |= upper === 'DR' ? SAYS_DR : SAYS_CR;
-    } else if (CURRENCY_CODES.has(upper) || (symbol && SYMBOL_PREFIXES.has(upper))) {
-      if (said & IS_CURRENCY && !symbol) return 0;
-      said |= IS_CURRENCY;
-    } else return 0;
-  }
-  return said;
-}
-
-/** Integer cents of one amount shape under the file's decimal mark; NaN if it does not fit.
- *  A cell that was empty (no PRESENT bit) is 0. */
-function shapeCents(digits, meta, decimalKind) {
-  if (!(meta & PRESENT)) return 0;
-  const last = meta & LAST_MASK;
-  let cents;
-  if (last === 0) {
-    cents = digits * 100;
-  } else if (last === decimalKind) {
-    if (!(meta & DECIMAL_OK)) return NaN;
-    const decimals = (meta >> DECIMALS_SHIFT) & DECIMALS_MASK;
-    if (decimals <= 2) {
-      cents = digits * (decimals === 0 ? 100 : decimals === 1 ? 10 : 1);
-    } else {
-      // more than two decimals: round half away from zero on the exact digits (v1 rounds a
-      // binary float, so "1.005" becomes 1.00 there and 1.01 here)
-      const unit = 10 ** (decimals - 2), whole = Math.floor(digits / unit);
-      cents = whole + ((digits - whole * unit) * 2 >= unit ? 1 : 0);
-    }
-  } else {
-    if (!(meta & THOUSANDS_OK)) return NaN;
-    cents = digits * 100;
-  }
-  return meta & NEGATIVE ? -cents : cents;
+/** The delimiter of a header line: v1's choice among comma, semicolon and tab, or a pipe when
+ *  the line has pipes and no comma to split on. */
+function sniffDelimiter(line) {
+  const delimiter = detectDelimiter(line);
+  const pipes = delimiter === ',' && line.indexOf(',') === -1 && line.indexOf('|') !== -1;
+  return (pipes ? '|' : delimiter).charCodeAt(0);
 }
 
 /**
@@ -1274,11 +1263,13 @@ export function createFileParser(name, hints) {
 /**
  * Read one CSV file without committing to a format → ParsedFile:
  *   { name, bytes, headers,
- *     evidence: { dateOrder: 'ymd'|'dmy'|'mdy'|null, decimal: '.'|','|null,
- *                 signFromType: true|false|null }      what this file's rows prove,
- *     needs:    { dateOrder, decimal, signFromType }   true where a hint would change how a
- *                                                      row of this file is read,
- *     reading(hints?) → { dateOrder, decimal, signFromType, notes }   how it would be read,
+ *     evidence: { dateOrder: 'ymd'|'dmy'|'mdy'|null, yearPlace: 'first'|'last'|null,
+ *                 decimal: '.'|','|null,
+ *                 signRule: 'written'|'type'|'card'|null }    what this file's rows prove,
+ *     needs:    { dateOrder, yearPlace, decimal, signRule }   true where a hint would change
+ *                                                             how a row of this file is read,
+ *     reading(hints?) → { dateOrder, shortYearFirst, decimal, signRule, notes }
+ *                                                             how it would be read,
  *     resolve(hints?) → FileResult }
  * reading and resolve may be called any number of times. options: { currentYear } for
  * two-digit years.
@@ -1305,7 +1296,7 @@ export function scanFile(name, text, options) {
  * lines) and always equals n + quarantined.length. An empty description is accepted as ''
  * (it is still money that moved; v1 keeps such rows too).
  *
- * hints: { dateOrder: 'dmy'|'mdy', decimal: '.'|',', signFromType: boolean } say how to read
+ * hints: { dateOrder: 'dmy'|'mdy', decimal: '.'|',', signRule: 'written'|'type'|'card' } say how to read
  * what the file leaves open, and are ignored wherever its own rows decide; { currentYear }
  * sets the pivot for two-digit years (yy is read as the latest year ending in yy that is not
  * after next year). Without hints an undecided file is read day/month/year with "1,234" as a

@@ -191,12 +191,16 @@ export function rangeChart(options) {
 
   const setActive = i => {
     groups.forEach((g, k) => g.classList.toggle('is-active', k === i));
-    buttons.forEach((b, k) => b.classList.toggle('is-active', k === i));
+    buttons.forEach((b, k) => {
+      b.classList.toggle('is-active', k === i);
+      b.parentNode?.classList.toggle('is-active', k === i);   // the list item is what stacks (styles/v2.css)
+    });
     figure.classList.toggle('has-active', i != null);
     readout.textContent = i == null ? idle : groups[i].dataset.tip;
     readout.classList.toggle('is-facts', i != null);
   };
-  const select = month => { if (typeof onSelect === 'function') onSelect(month); };
+  // The second argument is the month's label: the control that takes the focus back afterwards.
+  const select = i => { if (typeof onSelect === 'function') onSelect(geo.ridges[i].month, buttons[i]); };
 
   geo.ridges.forEach((ridge, i) => {
     const facts = ridgeFacts(byKey.get(ridge.month), { fmt, labelFor });
@@ -210,7 +214,7 @@ export function rangeChart(options) {
     ]);
     g.addEventListener('pointerenter', () => setActive(i));
     g.addEventListener('pointerleave', () => setActive(null));
-    g.addEventListener('click', () => select(ridge.month));
+    g.addEventListener('click', () => select(i));
     svg.append(g);                                 // append order = paint order = back to front
     groups.push(g);
 
@@ -221,6 +225,7 @@ export function rangeChart(options) {
     // One tab stop for the whole list (the newest month, at the front); arrow keys move it.
     b.tabIndex = i === n - 1 ? 0 : -1;
     if ((n - 1 - i) % step !== 0) b.classList.add('is-quiet');   // still focusable, shown on hover/focus
+    else li.classList.add('is-printed');
     b.dataset.month = ridge.month;
     b.dataset.tip = facts.text;
     b.setAttribute('aria-label', `${facts.text}. Show this month's rows.`);
@@ -228,7 +233,7 @@ export function rangeChart(options) {
     b.addEventListener('blur', () => setActive(null));
     b.addEventListener('pointerenter', () => setActive(i));
     b.addEventListener('pointerleave', () => { if (document.activeElement !== b) setActive(null); });
-    b.addEventListener('click', () => select(ridge.month));
+    b.addEventListener('click', () => select(i));
     b.addEventListener('keydown', e => {
       const to = rangeMove(i, e.key, n);           // Enter and Space stay the button's own click
       if (e.key.startsWith('Arrow') || e.key === 'Home' || e.key === 'End') e.preventDefault();

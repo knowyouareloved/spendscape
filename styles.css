@@ -45,7 +45,7 @@ a { color: var(--accent-text); }
   position: sticky; top: 0; z-index: 10;
   display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
   padding: 12px 24px; background: color-mix(in srgb, var(--bg) 85%, transparent);
-  backdrop-filter: blur(10px); border-bottom: 1px solid var(--border);
+  -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px); border-bottom: 1px solid var(--border);
 }
 .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 17px; color: var(--text); text-decoration: none; }
 .brand svg { width: 28px; height: 28px; }
@@ -68,6 +68,15 @@ select, input[type=search] {
   font: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--border);
   border-radius: 8px; padding: 6px 10px;
 }
+/* Safari keeps its own menu button and search field whatever border and background they are
+   given, so both are drawn here instead and look the same in every engine. The arrow is two
+   gradients, not an image: it follows the theme's colours. */
+select {
+  -webkit-appearance: none; appearance: none; padding-right: 26px;
+  background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%), linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+  background-position: right 13px center, right 8px center; background-size: 5px 5px; background-repeat: no-repeat;
+}
+input[type=search] { -webkit-appearance: none; appearance: none; }
 .select { display: flex; gap: 6px; align-items: center; color: var(--muted); font-size: 13px; }
 
 /* Landing */
@@ -166,7 +175,7 @@ h1 em { font-style: normal; color: var(--accent); }
 .table .num { text-align: right; white-space: nowrap; }
 .table .nowrap { white-space: nowrap; }
 .table .pos { color: var(--good); }
-.table select { padding: 3px 6px; font-size: 13px; }
+.table select { padding: 3px 24px 3px 6px; font-size: 13px; }
 .table .desc { max-width: 380px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pill { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
 .pill i { width: 8px; height: 8px; border-radius: 50%; }

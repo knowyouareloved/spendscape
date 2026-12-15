@@ -7,6 +7,7 @@
 import { test, eq, ok } from './harness.js';
 import { parseFile, createFileParser } from '../src/engine/ingest.js';
 import { emptyLedger, mergeFile } from '../src/engine/ledger.js';
+import { createEngine } from '../src/engine/engine.js';
 import { mulberry32, generateRows, formatRows } from '../bench/gen.mjs';
 
 const SEEDS = 60;
@@ -107,6 +108,123 @@ test('feeding a messy file to the parser in arbitrary chunks gives the identical
         at += size;
       }
       ok(JSON.stringify(plain(p.finish())) === JSON.stringify(whole), `seed ${seed} ${f.name}: chunked result differs`);
+    }
+  }
+});
+
+// ---- card statements: the sign rule is settled across files, so order and grouping cannot matter ----
+// One statement written the way three card exports write it (charges without a minus sign):
+// with a Type column, with nothing but a "payment received" line to go by, and with every
+// amount unsigned. Slices that hold no telling row borrow from the ones that do. The third
+// way proves nothing (the file is only assumed to be a card statement), so its slices are
+// held to the invariant, not to the whole export.
+const CARD_FORMATS = {
+  typed: {
+    header: 'Transaction Date,Description,Category,Type,Amount',
+    row: t => `${t.date},"${t.description}",Other,${t.cents < 0 ? 'Purchase' : 'Payment'},${(-t.cents / 100).toFixed(2)}`,
+  },
+  plain: {
+    header: 'Date,Description,Amount',
+    row: t => `${t.date},"${t.description}",${(-t.cents / 100).toFixed(2)}`,
+    payment: day => `${day},PAYMENT RECEIVED - THANK YOU,-250.00`,
+  },
+  words: {
+    header: 'Date,Details,Kind,Amount',
+    row: t => `${t.date},"${t.description}",x,${(Math.abs(t.cents) / 100).toFixed(2)}`,
+    payment: day => `${day},ONLINE PAYMENT - THANK YOU,x,250.00`,
+    assumedOnly: true,
+  },
+};
+function cardScenario(seed) {
+  const rand = mulberry32(seed * 7919 + 3);
+  const kind = ['typed', 'plain', 'words'][seed % 3];
+  const format = CARD_FORMATS[kind];
+  // "words" has no way to tell a refund from a charge, so its statement holds charges only
+  const all = generateRows({ rows: 120, years: 1, seed, refShare: 0.3 });
+  const rows = kind === 'words' ? all.filter(t => t.cents < 0) : all;
+  const lines = rows.map(format.row);
+  if (format.payment) for (let at = 10; at < rows.length; at += 25) lines.splice(at, 0, format.payment(rows[at].date));
+  const text = (from, to) => [format.header, ...lines.slice(from, to)].join('\n');
+  const files = [];
+  const count = 3 + Math.floor(rand() * 4);
+  for (let k = 0; k < count; k++) {
+    const from = Math.floor(rand() * lines.length), length = 1 + Math.floor(rand() * 40);
+    files.push({ name: `card-${seed}-${k}.csv`, text: text(from, from + length) });
+  }
+  files.push({ name: `card-${seed}-all.csv`, text: text(0, lines.length) });
+  const proven = !format.assumedOnly;
+  return { kind, proven, rows, payments: lines.length - rows.length, whole: files[files.length - 1], files, rand };
+}
+const engineView = (engine, state) => ({
+  checksum: state.run.ledger.checksum,
+  rows: state.run.ledger.rows,
+  summary: state.results.summary,
+  quarantine: engine.quarantine(0, 1e6).rows.map(q => `${q.fileName}:${q.line}:${q.reason}`).sort(),
+  receipts: state.run.files.map(f => [f.name, f.rowsRead, f.format.layout, f.format.notes]).sort(),
+});
+
+test('card statements: slices in any order and grouping give one ledger, the whole export\'s (45 seeds)', () => {
+  for (let seed = 1; seed <= 45; seed++) {
+    const { kind, proven, rows, payments, whole, files, rand } = cardScenario(seed);
+    const alone = createEngine();
+    const truth = alone.ingest([whole]);
+    eq(truth.run.ledger.rows, rows.length + payments, `seed ${seed} (${kind}): the whole export loads completely;`);
+    const spent = rows.reduce((sum, t) => sum + (t.cents < 0 ? -t.cents : 0), 0);
+    eq(Math.round(truth.results.summary.expenses * 100), spent, `seed ${seed} (${kind}): charges are money out;`);
+
+    const oneCall = createEngine();
+    const expected = engineView(oneCall, oneCall.ingest(shuffled(files, rand)));
+    if (proven) {
+      eq([expected.checksum, expected.rows], [truth.run.ledger.checksum, truth.run.ledger.rows], `seed ${seed} (${kind}): slices rebuild the whole;`);
+    }
+
+    const oneByOne = createEngine();
+    let state;
+    for (const f of shuffled(files, rand)) state = oneByOne.ingest([f]);
+    eq(engineView(oneByOne, state), expected, `seed ${seed} (${kind}): one by one;`);
+
+    const grouped = createEngine();
+    const order = shuffled(files, rand);
+    for (let at = 0; at < order.length;) {
+      const size = 1 + Math.floor(rand() * 3);
+      state = grouped.ingest(order.slice(at, at + size));
+      at += size;
+    }
+    eq(engineView(grouped, state), expected, `seed ${seed} (${kind}): grouped;`);
+
+    const again = grouped.ingest(shuffled(files, rand));
+    eq(again.run.files.slice(-files.length).map(f => f.loaded), files.map(() => 0), `seed ${seed} (${kind}): a re-import loads nothing;`);
+    eq([again.run.ledger.checksum, again.run.quarantine.total], [expected.checksum, expected.quarantine.length], `seed ${seed} (${kind}): a re-import changes nothing;`);
+  }
+});
+
+test('card statements and current accounts under one header row: any order and grouping give the same result (30 seeds)', () => {
+  // The files disagree on purpose: a card export, slices of it with nothing to go by, and a
+  // signed account, all with the same headers. What each file is read as may be the default,
+  // but it must be the same whatever the order.
+  for (let seed = 1; seed <= 30; seed++) {
+    const { files: cardFiles, rand } = cardScenario(seed * 3 + 1);          // the "plain" kind
+    const bank = generateRows({ rows: 60, years: 1, seed: seed + 500, refShare: 0.3 });
+    const bankLines = bank.map(t => `${t.date},"${t.description}",${(t.cents / 100).toFixed(2)}`);
+    bankLines.splice(5, 0, `${bank[5].date},PAYMENT RECEIVED - THANK YOU,90.00`);
+    const files = [...cardFiles,
+      { name: `bank-${seed}.csv`, text: ['Date,Description,Amount', ...bankLines].join('\n') },
+      { name: `bank-${seed}-part.csv`, text: ['Date,Description,Amount', ...bankLines.slice(20, 40)].join('\n') }];
+    const first = createEngine();
+    const expected = engineView(first, first.ingest(files));
+    const notesOf = name => expected.receipts.find(receipt => receipt[0] === name)[3];
+    ok(notesOf(cardFiles[cardFiles.length - 1].name)[0].startsWith('read as a card statement'), `seed ${seed}: the card export is read as one`);
+    eq(notesOf(`bank-${seed}.csv`), [], `seed ${seed}: the account that proves its signs is read as written`);
+    for (let round = 0; round < 3; round++) {
+      const engine = createEngine();
+      const order = shuffled(files, rand);
+      let state;
+      for (let at = 0; at < order.length;) {
+        const size = 1 + Math.floor(rand() * 3);
+        state = engine.ingest(order.slice(at, at + size));
+        at += size;
+      }
+      eq(engineView(engine, state), expected, `seed ${seed}, round ${round};`);
     }
   }
 });

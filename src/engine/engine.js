@@ -116,7 +116,7 @@ const OPEN_QUESTIONS = [
   { field: 'dateOrder', anyHeader: true, decides: e => e.dateOrder === 'dmy' || e.dateOrder === 'mdy' },
   { field: 'yearPlace', anyHeader: false, decides: e => e.yearPlace !== null },
   { field: 'decimal', anyHeader: false, decides: e => e.decimal !== null },
-  { field: 'signFromType', anyHeader: false, decides: e => e.signFromType !== null },
+  { field: 'signRule', anyHeader: false, decides: e => e.signRule !== null },
 ];
 
 /** "a.csv", or "a.csv and 2 other files": the lenders named on a receipt. */
@@ -170,7 +170,7 @@ function hintsFor(content, pools) {
 
 /** The part of a reading that decides the rows; the notes are wording on top of it. */
 const readingKey = reading =>
-  `${reading.dateOrder}|${reading.shortYearFirst}|${reading.decimal}|${reading.signFromType}`;
+  `${reading.dateOrder}|${reading.shortYearFirst}|${reading.decimal}|${reading.signRule}`;
 
 const NO_REREAD = deepFreeze({ count: 0, changed: [] });
 
