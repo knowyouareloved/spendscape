@@ -47,7 +47,8 @@ const TIME_OF_DAY = new RegExp('^(?:T|[ \\t]+)\\d{1,2}:\\d{2}(?::\\d{2}(?:[.,]\\
 // A date with its month as a word: "05 Jan 2026", "5-ene-26", "5 de enero de 2026", and
 // "Jan 5, 2026". The last group is whatever follows the year.
 const BETWEEN_PARTS = '[\\s/.,-]+(?:de\\s+)?';
-const DAY_MONTH_YEAR = new RegExp(`^(\\d{1,2})${BETWEEN_PARTS}(\\p{L}{3,12})\\.?${BETWEEN_PARTS}(\\d{4}|\\d{2})(.*)$`, 'u');
+const DAY_MONTH_YEAR = new RegExp(
+  `^(\\d{1,2})${BETWEEN_PARTS}(\\p{L}{3,12})\\.?${BETWEEN_PARTS}(\\d{4}|\\d{2})(.*)$`, 'u');
 const MONTH_DAY_YEAR = /^(\p{L}{3,12})\.?[\s/.-]+(\d{1,2})(?:,\s*|[\s/.-]+)(\d{4})(.*)$/u;
 // Month names and their usual abbreviations in English, Spanish, German and French, folded.
 const MONTH_NAMES = new Map([

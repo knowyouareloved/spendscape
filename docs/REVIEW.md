@@ -128,6 +128,33 @@ quarantined and 9 load with differences (two of those with a receipt note).
 
 After the fixes the patrol's 1,400 seeded sets of overlapping slices ran again with no failure.
 
+## Cross-browser round
+
+The page had only ever been run in Chrome. It was driven end to end in Chromium 158.0.8127.107,
+Firefox 155.0 and WebKit 26.6 with Playwright 1.63.0 on Linux, at 1280×800 and 390×780, light
+and dark: the demo in the worker and in-process, files through the file input, traces by mouse
+and keyboard, a category and currency change across a reload, both downloads, the worker
+answering 404, and the unit suites inside each engine. Screenshots of the three engines were
+compared side by side. WebKit under Playwright on Linux is Safari's engine, not Safari itself;
+Safari on macOS and iOS was not run.
+
+### Page
+
+| Finding | Status |
+|---|---|
+| Firefox, WebKit: the tooltip of a chart mark reached with the keyboard disappeared at once. Focus scrolls the page under a mouse that is lying still, and these engines then report the pointer entering whatever is under it | Fixed in `src/ui/tooltip.js`: a tooltip anchored by the keyboard ignores pointer events that are not on a mark, and follows a scroll. Checked by `tests/xbrowser.mjs` |
+| All engines: a click on a printed month label of the Range ("Dec") opened the neighbouring month, whose hidden label lay on top of it | Fixed. Printed labels stack over hidden ones (`src/ui/range.js`, `styles/v2.css`). Checked by `tests/xbrowser.mjs` |
+| WebKit: the currency and category selects kept the engine's own button look whatever border and background they were given, and made the top bar 5 px taller | Fixed. Selects and the search field are drawn by the stylesheet in every engine (`styles.css`); checked by eye |
+| Safari on macOS does not focus a button on a mouse click, so the trace sheet would hand the focus back to the page instead of the number that opened it | Fixed without being reproduced (Linux WebKit focuses the button): the sheet is told which control opened it (`focusReturnTarget` in `src/ui/trace.js`, `tests/ui.test.js`) |
+| The top bar's blur needs a prefix in Safari before version 18 | Fixed, `-webkit-backdrop-filter` added; not checked in an old Safari |
+| WebKit shows a focus ring on the sheet's close button after a mouse click; Firefox breaks long file names at other places and picks another monospace font on the test machine | Left. Nothing is hidden or misplaced |
+
+Nothing had to change for module workers, the content-security policy, `<dialog>` and its
+backdrop, `color-mix()`, `:has()`, sticky positioning, blob downloads or `Intl` formatting: the
+three engines gave the same KPI text, mark counts, ledger checksum and exported bytes.
+
+### Engine
+
 ## What held up
 
 Order and grouping independence after the ingest fix was attacked with 150 seeded sets of 3

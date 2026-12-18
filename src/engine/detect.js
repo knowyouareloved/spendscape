@@ -231,7 +231,8 @@ export function kBuildInsights(batch, { recurring, anomalies, monthly }, { curre
     insights.push({
       tone: savingsRate >= 0.2 ? 'good' : savingsRate >= 0 ? 'neutral' : 'bad',
       text: `You kept ${(savingsRate * 100).toFixed(0)}% of your income${
-        savingsRate >= 0.2 ? ' (above the common 20% guideline)' : savingsRate < 0 ? ' (spending exceeded income)' : ''}.`,
+        savingsRate >= 0.2 ? ' (above the common 20% guideline)'
+          : savingsRate < 0 ? ' (spending exceeded income)' : ''}.`,
     });
   }
 
@@ -266,7 +267,8 @@ export function kBuildInsights(batch, { recurring, anomalies, monthly }, { curre
       const percent = Math.abs((biggest.delta / biggest.prior) * 100).toFixed(0);
       insights.push({
         tone: up ? 'bad' : 'good',
-        text: `${biggest.category} ${up ? 'rose' : 'fell'} ${percent}% in ${monthName(months[lastIdx])} versus your average.`,
+        text: `${biggest.category} ${up ? 'rose' : 'fell'} ${percent}% in ${monthName(months[lastIdx])} `
+          + 'versus your average.',
       });
     }
   }
@@ -280,7 +282,8 @@ export function kBuildInsights(batch, { recurring, anomalies, monthly }, { curre
 
   const weekendShare = -weekend / (expenses || 1);
   if (weekendShare > 0.4) {
-    insights.push({ tone: 'neutral', text: `${(weekendShare * 100).toFixed(0)}% of your spending happens on weekends.` });
+    const weekendPercent = (weekendShare * 100).toFixed(0);
+    insights.push({ tone: 'neutral', text: `${weekendPercent}% of your spending happens on weekends.` });
   }
 
   return insights;

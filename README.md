@@ -26,9 +26,9 @@ on anything stored beyond your category corrections and display currency.
 
 - **Imports several files into one ledger.** Overlapping exports are de-duplicated as a
   multiset, so two identical coffees on one day survive and a re-import adds nothing.
-- **Sets broken rows aside with a reason** (impossible date, unreadable amount, wrong column
-  count, unterminated quote, and four more) instead of dropping them, and shows them: data
-  quality is on the page, not in a log.
+- **Sets broken rows aside with one of nine reasons** (impossible date, unreadable amount,
+  wrong column count, unterminated quote, a row marked declined or reverted, and four more)
+  instead of dropping them, and shows them: data quality is on the page, not in a log.
 - **Reads files consistently.** A file whose dates never pass the 12th cannot say whether it
   is day-first or month-first, so it borrows the answer from the other files of the ledger.
   The receipt says when a reading was assumed, and a notice names any earlier file that a
@@ -91,8 +91,9 @@ Why it is built this way, and what I decided not to build: [docs/DESIGN.md](docs
 
 | | |
 |---|---|
-| Unit and property tests | 275 tests in 11 suites, zero dependencies, `npm test` |
+| Unit and property tests | 289 tests in 11 suites, zero dependencies, `npm test` |
 | Browser test | 64 checks in headless Chrome over the DevTools protocol, no install, `npm run test:browser` |
+| Firefox and WebKit | 30 checks per engine and the 289 unit tests inside each, with Playwright when it is installed (optional, not in CI), `npm run test:xbrowser` |
 | Benchmark gate in CI | the first version and the engine on the same 100,000 generated rows: answers equal to the cent, row and reason counts equal to the generator's, engine at least 2× faster |
 | Review log | fuzzing, a browser QA pass and hand-run mutation testing; what broke and what was done about it is in [docs/REVIEW.md](docs/REVIEW.md) |
 
@@ -115,6 +116,11 @@ table). A million rows is a stress test of the design, not a use case.
   chart value.
 - Deployed on GitHub Pages straight from `main`.
 
+**Browsers.** Tested in three engines with Playwright 1.63.0 on Linux: Chromium 158.0.8127.107,
+Firefox 155.0 and WebKit 26.6, at 1280×800 and 390×780, light and dark. WebKit under Playwright
+on Linux is Safari's engine, not Safari itself: Safari on macOS and iOS has not been run. CI
+runs Chrome only; the Firefox and WebKit run is a manual step (below).
+
 ## Run it locally
 
 ```bash
@@ -126,6 +132,10 @@ python3 -m http.server 8000   # any static server works
 
 npm test                 # Node 22+, no install needed
 npm run test:browser     # needs Chrome or Chromium on the machine
+
+# optional: the same page in Firefox and WebKit. Playwright is not a dependency of the project.
+npm install --no-save playwright && npx playwright install firefox webkit
+npm run test:xbrowser    # without Playwright it says so and tests nothing
 npm run bench            # rewrites BENCH.md; use -- --full to keep the 1M-row section
 ```
 
@@ -156,9 +166,17 @@ src/app.js           page state, rendering, trace triggers
 src/client.js        promise RPC to the engine: worker first, in-process fallback
 src/worker.js        thin shell around engine.handle
 src/engine/
+  ingest.js          the reader's public face: scan a file, resolve it, the reason sentences
+  csv-scanner.js     text in chunks → lines → records of cells (quotes, line ends)
   columns.js         header row → which column is the date, the description, the amount
+  date-cell.js       one date cell → its parts; parts + a date order → a day number
+  amount-cell.js     one amount cell → digits and sign; digits + a decimal mark → cents
+  file-scan.js       records → candidate rows in typed columns + quarantine with reasons
+  format-evidence.js what a file's own rows prove about its format, and what they leave open
+  sign-rule.js       how amounts are signed: as written, by a Type column, card statement
+  resolve.js         candidate rows + one reading → days, cents and receipt notes
+  text.js            character codes and small helpers the readers share
   calendar.js        day numbers ↔ calendar dates
-  ingest.js          parser → typed columns + quarantine with reasons
   ledger.js          multiset de-dup merge, canonical order, checksum, lineage
   batch.js           dictionary categorisation, overrides, toRows
   kernels.js         aggregates, monthly footers, row queries
