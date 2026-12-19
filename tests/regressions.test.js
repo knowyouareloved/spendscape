@@ -2,7 +2,7 @@
 // that the other suites let through when it was planted in src/engine/ by hand.
 import { test, eq, ok } from './harness.js';
 import { parseFile, scanFile, createFileParser } from '../src/engine/ingest.js';
-import { mapColumns } from '../src/engine/columns.js';
+import { mapColumns, isPaymentToCard } from '../src/engine/columns.js';
 import { emptyLedger, mergeFile } from '../src/engine/ledger.js';
 import { createEngine } from '../src/engine/engine.js';
 import { loadTransactions } from '../src/csv.js';
@@ -758,4 +758,66 @@ test('headers that used to be refused: title lines above them, pipes, French, th
   eq(columns('Date;Name / Description;Account;Counterparty;Code;Debit/credit;Amount (EUR)').slice(1), [[1, 3], 6]);
   // the yen sign that is a letter is a currency like any other
   eq(amountsOf(parseFile('jp.csv', `${H}\n2026/01/05,SEVEN ELEVEN,-680円\n2026/01/06,SALARY,"320,000円"`)), [-680, 320000]);
+});
+
+// ---- found by the release patrol ----
+
+test('one transfer that says "pago ... gracias" does not turn a current account into a card statement', () => {
+  // Bizum and Zelle memos are free text; most amounts of the account have a minus, so it is not a card
+  const account = ['05/01/2026;MERCADONA MADRID;-42,10', '13/01/2026;NETFLIX.COM;-12,99',
+    '15/01/2026;BIZUM PAGO CENA GRACIAS;-20,00', '28/01/2026;NOMINA ACME SL;2.650,00',
+    '03/02/2026;ALQUILER PISO;-1.234,56', '14/02/2026;CAFE BAR;-4,50'];
+  const es = parseFile('es.csv', csv('Fecha;Concepto;Importe', account));
+  eq([amountsOf(es), es.format.notes], [[-42.1, -12.99, -20, 2650, -1234.56, -4.5], []]);
+  const scan = scanFile('es.csv', csv('Fecha;Concepto;Importe', account));
+  eq([scan.evidence.signRule, scan.needs.signRule], [null, false], 'it proves nothing and borrows nothing;');
+  const zelle = '2026-01-15,ZELLE PAYMENT TO JOHN THANK YOU FOR DINNER,-20.00';
+  const en = file('en.csv', '2026-01-05,TESCO,-42.10', zelle, '2026-01-16,RENT,-900.00', '2026-01-28,SALARY,2650.00');
+  eq(amountsOf(en), [-42.1, -20, -900, 2650]);
+  // ... and it lends nothing: a second export with the same headers stays as written too
+  const first = { name: 'en.csv', text: csv(H, ['2026-01-05,TESCO,-42.10', zelle, '2026-01-16,RENT,-900.00']) };
+  const later = { name: 'later.csv', text: csv(H, ['2026-03-05,TESCO,-10.00', '2026-03-28,SALARY,2650.00']) };
+  const both = importAll([first, later]);
+  eq([both.results.summary.income, both.results.summary.expenses], [2650, 972.1]);
+  // a card statement is still one: its charges have no minus, the payment and a refund do
+  const card = file('card.csv', '2026-01-15,MERCADONA,42.10', '2026-01-16,NETFLIX,12.99',
+    '2026-01-20,PAYMENT - THANK YOU,-500.00', '2026-01-22,REFUND AMAZON,-19.99');
+  eq(amountsOf(card), [-42.1, -12.99, 500, 19.99]);
+});
+
+test('a slice of a typed export is not proven signed by a credit row that has a minus', () => {
+  // the whole export signs by its Type column and sets "CREDIT,-5.00" aside (two signs); so must the slice
+  const head = 'Posted Date,Payee,Type,Amount';
+  const rows = ['01/15/2026,MERCADONA,DEBIT,42.10', '01/20/2026,PAYMENT - THANK YOU,CREDIT,500.00',
+    '01/21/2026,REVERSAL,CREDIT,-5.00'];
+  const whole = { name: 'whole.csv', text: csv(head, rows) };
+  const slice = { name: 'slice.csv', text: csv(head, rows.slice(1)) };
+  eq(scanFile('slice.csv', slice.text).evidence.signRule, null);
+  for (const order of [[whole, slice], [slice, whole]]) {
+    const s = importAll(order);
+    const { income, expenses } = s.results.summary;
+    eq([s.run.ledger.rows, s.run.quarantine.total, income, expenses], [2, 2, 500, 42.1]);
+  }
+});
+
+test('a very long description full of "payment" is checked for a card payment in linear time', () => {
+  const long = 'payment '.repeat(60000);   // 480,000 characters, and never a "thank you"
+  const thanks = 'thank you '.repeat(60000);
+  const started = Date.now();
+  const r = file('long.csv', `2026-01-05,${long},-1.00`, `2026-01-06,${thanks},-2.00`, '2026-01-07,PAYMENT THANK YOU,3.00');
+  ok(Date.now() - started < 1500, `reading took ${Date.now() - started} ms`);
+  eq(amountsOf(r), [-1, -2, 3]);
+  const said = ['PAYMENT - THANK YOU', 'Thank you for your payment', 'PAGO RECIBIDO', 'PYMT RECEIVED',
+    'EPAYMENT THANK YOU', 'THANK YOU', 'PAYMENT'];
+  eq(said.map(isPaymentToCard), [true, true, true, true, false, false, false]);
+});
+
+test('a "Status" column is read for declined rows also when a "State" column stands before it', () => {
+  const head = 'Date,Description,City,State,Status,Amount';
+  eq(mapColumns(head.split(',')).status, 4);
+  const rows = ['2026-01-05,TESCO,FRESNO,CA,Posted,-42.10', '2026-01-06,SHELL,ALBANY,NY,Declined,-12.10'];
+  const r = parseFile('s.csv', csv(head, rows));
+  eq([amountsOf(r), reasons(r)], [[-42.1], ['3:not_completed']]);
+  // alone, "State" is still read: Revolut writes REVERTED there
+  eq(mapColumns('Date,Description,State,Amount'.split(',')).status, 2);
 });

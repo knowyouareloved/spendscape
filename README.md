@@ -91,9 +91,9 @@ Why it is built this way, and what I decided not to build: [docs/DESIGN.md](docs
 
 | | |
 |---|---|
-| Unit and property tests | 289 tests in 11 suites, zero dependencies, `npm test` |
+| Unit and property tests | 293 tests in 11 suites, zero dependencies, `npm test` |
 | Browser test | 64 checks in headless Chrome over the DevTools protocol, no install, `npm run test:browser` |
-| Firefox and WebKit | 30 checks per engine and the 289 unit tests inside each, with Playwright when it is installed (optional, not in CI), `npm run test:xbrowser` |
+| Firefox and WebKit | 31 checks per engine and the 293 unit tests inside each, with Playwright when it is installed (optional, not in CI), `npm run test:xbrowser` |
 | Benchmark gate in CI | the first version and the engine on the same 100,000 generated rows: answers equal to the cent, row and reason counts equal to the generator's, engine at least 2× faster |
 | Review log | fuzzing, a browser QA pass and hand-run mutation testing; what broke and what was done about it is in [docs/REVIEW.md](docs/REVIEW.md) |
 
@@ -141,9 +141,10 @@ npm run bench            # rewrites BENCH.md; use -- --full to keep the 1M-row s
 
 ## Supported files
 
-A CSV whose first row is a header with a date, a description and an amount (or debit and
-credit) column, named in English or Spanish. Anything else is refused with the headers it
-found, not guessed at. Examples:
+A CSV (comma, semicolon, tab or pipe) with a header row that names a date, a description and
+an amount (or debit and credit) column in English or Spanish; the plain German and French
+exports are read too, and up to nine lines of title text above the header are skipped. Anything
+else is refused with the headers it found, not guessed at. Examples:
 
 ```csv
 Date,Description,Amount

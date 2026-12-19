@@ -37,8 +37,12 @@ export const OUT = -1, IN = 1, AS_WRITTEN = 0, NEGATED = 2, NO_WORD = 3, TWO_SIG
  *      quarantined (wayOf). A debit is money out under every rule, so a file that writes
  *      its debits both with and without a minus (case 1) still loads them all as money out.
  *   4. A payment received by a card ("PAYMENT - THANK YOU", a "Payments and Credits"
- *      category) with a minus: CARD. Without a minus, next to other amounts that have one:
- *      WRITTEN.
+ *      category) with a minus, in a file whose other amounts look like a card's: those
+ *      without a minus (the charges) are at least as many as those with a minus that no
+ *      word of the row explains: CARD. The second half matters: people write "pago cena,
+ *      gracias" on a transfer, and that one line in a current account, where most amounts
+ *      have a minus, must not turn the account upside down. Without a minus, next to other
+ *      amounts whose minus no word of their row explains: WRITTEN.
  *   5. Credits marked CR, no debit marked DR, and no other amount with a sign: CARD.
  *   6. The headers of a card export that is known to write its charges unsigned: CARD.
  * Each is a fact about rows that are there, never about rows that are missing, so a slice
@@ -60,7 +64,7 @@ export function signEvidence(scan) {
   // among the rows read from the amount cell
   let withMinus = 0, withoutMinus = 0;
   let debitWordSigned = 0, debitWordUnsigned = 0, chargeSigned = 0, chargeUnsigned = 0;
-  let paymentsSigned = 0, paymentsUnsigned = 0, othersSigned = 0, unexplainedMinus = 0;
+  let paymentsSigned = 0, paymentsUnsigned = 0, othersUnsigned = 0, unexplainedMinus = 0;
   let markedCredit = 0, markedDebit = 0, plainSigned = 0, plainUnsigned = 0;
   let debitWordCode = -1, chargeCode = -1;
   for (let i = 0; i < count; i++) {
@@ -88,9 +92,10 @@ export function signEvidence(scan) {
     }
     if (card === PAYMENT_TO_CARD || scan.paymentDescriptions[scan.descCode[i]] === 1) {
       if (minus) paymentsSigned++; else paymentsUnsigned++;
-    } else if (minus) {
-      othersSigned++;
-      if (sign !== 1 && card !== PAID_BACK) unexplainedMinus++;
+    } else if (!minus) {
+      othersUnsigned++;
+    } else if (sign !== 1 && card !== PAID_BACK) {
+      unexplainedMinus++;
     }
   }
   if (debitsSigned > 0 && debitsUnsigned > 0) {
@@ -115,11 +120,13 @@ export function signEvidence(scan) {
     return CARD;
   }
   if (debitWordUnsigned > 0) return TYPE;
-  if (paymentsSigned > 0 && paymentsUnsigned === 0) {
+  if (paymentsSigned > 0 && paymentsUnsigned === 0 && unexplainedMinus <= othersUnsigned) {
     scan.cardWhy = 'payments to the card are written with a minus sign';
     return CARD;
   }
-  if (paymentsUnsigned > 0 && paymentsSigned === 0 && othersSigned > 0) return WRITTEN;
+  // A minus on a row that a column calls a credit or a refund proves nothing here: a typed
+  // export quarantines that row, and a slice of it must not load it by calling itself signed.
+  if (paymentsUnsigned > 0 && paymentsSigned === 0 && unexplainedMinus > 0) return WRITTEN;
   if (markedCredit > 0 && markedDebit === 0 && plainUnsigned > 0 && plainSigned === 0) {
     scan.cardWhy = 'credits are marked CR and no other amount has a sign';
     return CARD;

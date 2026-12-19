@@ -94,8 +94,8 @@ The same holds for where a two-digit year stands and for the sign rule: whether 
 signed as written, take their sign from a `Type` column, or belong to a card statement that
 writes charges without a minus sign. A card statement is recognised only by something the
 file shows: a `Purchase` or `Sale` on an unsigned amount, a "payment, thank you" line with a
-minus, credits marked `CR` beside unsigned charges, or the header row of an American Express,
-Apple Card or Discover export; the receipt says which. A file that only looks like one (no
+minus where the other amounts mostly have none, credits marked `CR` beside unsigned charges, or
+the header row of an American Express, Apple Card or Discover export; the receipt says which. A file that only looks like one (no
 minus anywhere and a few payment lines) is read as one, says "assumed", and lends nothing.
 An undecided file borrows from decided files (same header row first; date order also from
 any decided day/month file), and when a later import settles an earlier file, that file is
@@ -185,7 +185,16 @@ Reading files:
   reading either, because a file borrows it only when at most half of its amounts carry a
   minus that no word explains (otherwise a current account sharing the header row would be
   turned upside down). `Sale` counts as a charge, so a seller's export with unsigned sales is
-  read as a card statement; the receipt says so.
+  read as a card statement; the receipt says so. A "payment … thank you" or "pago … gracias"
+  line with a minus proves a card statement only where the amounts without a minus are at least
+  as many as those with a minus that nothing explains, because people write those words on
+  transfers; a current account of three or four rows can still meet that and be read upside
+  down, with the receipt saying why. And an account that only receives money (no minus
+  anywhere) with a few "payment received" lines is assumed to be a card statement: its income
+  loads as spending, and the receipt says "assumed".
+- Debit and credit columns whose credit cells are written with a minus (Citi's card export
+  writes payments that way) load those rows as money out, with a receipt note; nothing in one
+  row tells that convention from a reversed credit.
 - A `Type` column signs the amounts only when its words are known (debit/credit). A row it
   calls a debit is money out however it is signed; a slice of a typed export that has no
   debit row, imported alone, is read as written and corrected once a file with the same

@@ -851,8 +851,13 @@ $('#moreBtn').addEventListener('click', moreTransactions);
 installTooltip($('#tooltip'));
 
 // The monthly bars are drawn for the width of their card; when that changes they are drawn again.
+// Not inside the observer's own callback: the new chart has another height, which the observer
+// would have to report in the same frame, and WebKit raises "ResizeObserver loop completed with
+// undelivered notifications" as a page error when "New file" is followed at once by an import.
 new ResizeObserver(() => {
-  if (state.results && barsWidth($('#monthlyChart').clientWidth) !== barsDrawnFor) renderBars();
+  requestAnimationFrame(() => {
+    if (state.results && barsWidth($('#monthlyChart').clientWidth) !== barsDrawnFor) renderBars();
+  });
 }).observe($('#monthlyChart'));
 
 // The notice sticks under the top bar, whose height depends on the screen and on wrapping.

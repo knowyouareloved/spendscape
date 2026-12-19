@@ -290,6 +290,22 @@ async function checkUpload(browser, origin, dir) {
     await page.waitForFunction(() => !document.querySelector('#notice').hidden, null, { timeout: TIMEOUT });
     const notice = await page.evaluate(() => document.querySelector('#notice .msg-text').textContent);
     check(`${label}: a file that is not a statement is named in a notice and the ledger is kept`, /not-a-statement\.csv/.test(notice) && /date column/.test(notice) && (await receipt(page)).loaded === 28, notice);
+    // "New file" and an import with no frame between them: the monthly chart is drawn hidden and
+    // again when it gets its width, and WebKit reported that redraw as a ResizeObserver page error.
+    for (let i = 0; i < 3; i++) {
+      await page.locator('#resetBtn').click();
+      await page.locator('#fileInput').setInputFiles(paths['first.csv']);
+    }
+    await dashboardReady(page);
+    await sleep(400);
+    const again = await receipt(page);
+    const bars = await page.evaluate(() => {
+      const box = document.querySelector('#monthlyChart');
+      return Math.abs(box.querySelector('svg').viewBox.baseVal.width - Math.min(760, box.clientWidth)) <= 1;
+    });
+    check(`${label}: "New file" then an import at once gives one ledger, bars as wide as their card and no page error`,
+      again.rowsRead === 21 && again.loaded === 20 && bars && !rec.errors.some(e => /ResizeObserver/.test(e)),
+      JSON.stringify({ again, bars, errors: rec.errors }));
     await page.locator('#resetBtn').click();
     await page.waitForFunction(() => !document.querySelector('#landing').hidden && document.querySelector('#dashboard').hidden);
     check(`${label}: "New file" goes back to the landing page with the focus on the dropzone`, await page.evaluate(() => document.activeElement?.id === 'dropzone'));

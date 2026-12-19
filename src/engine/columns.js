@@ -116,9 +116,13 @@ const SAYS_PAID_BACK = wordSet('payment|payments|pago|pagos|refund|refunds|retur
 // and in a description.
 const SAYS_PAYMENT_RECEIVED = wordSet('payments and credits|payment credit|payments credits'
   + '|payment thank you|payment received|pago recibido');
-const PAYMENT_WORD = '(?:payment|pymt|pmt|pago)', THANKS = '(?:thank\\s*you|gracias)';
-const PAYMENT_RECEIVED = new RegExp(`\\b${PAYMENT_WORD}\\b.*\\b(?:${THANKS}|received|recibido)\\b`
-  + `|\\b${THANKS}\\b.*\\b${PAYMENT_WORD}\\b`, 'i');
+// A payment word followed by thanks or "received", or thanks followed by a payment word. Each
+// word is searched for on its own: one pattern with ".*" between the two starts again at every
+// "payment" of a description that never says thanks, which is quadratic in its length.
+// (The two words may also stand on different lines of a cell that holds a line break.)
+const PAYMENT_WORD = /\b(?:payment|pymt|pmt|pago)\b/i;
+const THANKS = /\b(?:thank\s*you|gracias)\b/i;
+const THANKS_OR_RECEIVED = /\b(?:thank\s*you|gracias|received|recibido)\b/i;
 export const CHARGE = -1, PAID_BACK = 1, PAYMENT_TO_CARD = 2;
 
 // A "Status" column. Rows it marks as never completed moved no money; rows it marks as
@@ -172,7 +176,13 @@ export function cardWord(cell) {
 }
 
 /** Whether a description is a card's line for a payment it received ("PAYMENT - THANK YOU"). */
-export const isPaymentToCard = description => PAYMENT_RECEIVED.test(description);
+export function isPaymentToCard(description) {
+  const after = (first, then) => {
+    const found = first.exec(description);
+    return found !== null && then.test(description.slice(found.index + found[0].length));
+  };
+  return after(PAYMENT_WORD, THANKS_OR_RECEIVED) || after(THANKS, PAYMENT_WORD);
+}
 
 /** COMPLETED, PENDING or NOT_COMPLETED: what a cell of a "Status" column says. */
 export function statusOf(cell) {
@@ -309,7 +319,10 @@ export function mapColumns(headers) {
 
   const used = [date, ...descriptions, ...money, ...types];
   const named = wanted => columnsOf(ranked((name, foldedName) => (wanted.has(foldedName) ? 1 : 0), used));
-  const statuses = named(STATUS_NAMES);
+  // "State" is also where an export keeps the merchant's state (CA, NY): beside a column
+  // that says status in its name, that one is the status.
+  const statusLike = named(STATUS_NAMES);
+  const statuses = [...statusLike.filter(column => folded[column].includes('status')), ...statusLike];
   const amount = amounts.length ? amounts[0].column : -1;
   const debit = debits.length ? debits[0].column : -1, credit = credits.length ? credits[0].column : -1;
   // a known card export is one signed amount column; with debit and credit columns the
