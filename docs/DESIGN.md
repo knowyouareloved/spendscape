@@ -108,8 +108,8 @@ re-read them (a re-import of the same content shares them).
 
 ## 7. Why one worker and not a pool?
 
-At a million rows the whole pipeline takes about 2.3 seconds (parse 1,205 ms, merge 458 ms,
-categorise 375 ms, aggregates and detection 310 ms; BENCH.md), which would freeze the page, so
+At a million rows the whole pipeline takes about 2.3 seconds (parse 1,250 ms, merge 447 ms,
+categorise 347 ms, aggregates and detection 292 ms; BENCH.md), which would freeze the page, so
 all of it runs in one worker. A pool would not help: the aggregate stage is the smallest of
 the four, splitting it was slower in a one-off trial because the columns have to be copied,
 and GitHub Pages cannot send the COOP/COEP headers that SharedArrayBuffer needs. The worker
