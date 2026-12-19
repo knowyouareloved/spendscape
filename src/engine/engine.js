@@ -11,8 +11,9 @@
 // to them would be editing the engine's own answers.
 //
 // Files of one ledger are read consistently. A file whose own rows do not show its date
-// order, where its two-digit years stand, its decimal mark, or whether its "Type" column
-// gives the sign (see ingest.js) borrows the answer from files that do show it:
+// order, where its two-digit years stand, its decimal mark, or how its amounts are signed
+// (as written, by a "Type" column, or as a card statement; see format-evidence.js and
+// sign-rule.js) borrows the answer from files that do show it:
 //   - from the decided files with the same header row, if those agree with each other;
 //   - for the date order only, otherwise from all decided day/month or month/day files, if
 //     those agree (people's banks tend to share a date habit; a year place, a decimal mark
@@ -23,8 +24,8 @@
 // the reading of a file depends on the set of files and never on their order. The price:
 // when a later import changes how an earlier undecided file is read, that file is read again
 // from its kept scan and the ledger is rebuilt from every file's rows. Only a changed reading
-// (date order, year place, decimal mark, sign rule) costs a rebuild; when just the wording of a note
-// changes ("taken from a.csv and 3 other files"), the receipts are refreshed and nothing is
+// (date order, year place, decimal mark, sign rule) costs a rebuild; when just the wording of
+// a note changes ("taken from a.csv and 3 other files"), the receipts are refreshed and nothing is
 // merged again. run.reread reports both numbers that matter to the page: how many earlier
 // imports were read again and which files now read differently.
 //
@@ -116,7 +117,7 @@ const OPEN_QUESTIONS = [
   { field: 'dateOrder', anyHeader: true, decides: e => e.dateOrder === 'dmy' || e.dateOrder === 'mdy' },
   { field: 'yearPlace', anyHeader: false, decides: e => e.yearPlace !== null },
   { field: 'decimal', anyHeader: false, decides: e => e.decimal !== null },
-  { field: 'signFromType', anyHeader: false, decides: e => e.signFromType !== null },
+  { field: 'signRule', anyHeader: false, decides: e => e.signRule !== null },
 ];
 
 /** "a.csv", or "a.csv and 2 other files": the lenders named on a receipt. */
@@ -153,7 +154,7 @@ function lenderPools(all) {
 /**
  * What an undecided file should borrow (see the header comment). Returns the hints for
  * ParsedFile.reading and .resolve; an empty object means "use the default". A file never
- * lends to itself: it asks only where its own evidence is null (ingest.js, collectEvidence).
+ * lends to itself: it asks only where its own evidence is null (format-evidence.js).
  */
 function hintsFor(content, pools) {
   const hints = {};
@@ -170,7 +171,7 @@ function hintsFor(content, pools) {
 
 /** The part of a reading that decides the rows; the notes are wording on top of it. */
 const readingKey = reading =>
-  `${reading.dateOrder}|${reading.shortYearFirst}|${reading.decimal}|${reading.signFromType}`;
+  `${reading.dateOrder}|${reading.shortYearFirst}|${reading.decimal}|${reading.signRule}`;
 
 const NO_REREAD = deepFreeze({ count: 0, changed: [] });
 
@@ -289,7 +290,8 @@ export function createEngine(options) {
       }
       if (content.result) changed.add(id);
       const open = OPEN_QUESTIONS.some(question => content.needs[question.field]);
-      known.set(id, { ...content, reading: key, result: content.scan.resolve(hints), scan: open ? content.scan : null });
+      const result = content.scan.resolve(hints);
+      known.set(id, { ...content, reading: key, result, scan: open ? content.scan : null });
     }
     return { changed, renoted };
   }
@@ -363,7 +365,8 @@ export function createEngine(options) {
 
     ledger = merged.ledger; batch = nextBatch; results = deepFreeze(nextResults);
     files = merged.files; entries = entries.concat(parsed.fresh); contents = parsed.known;
-    last = { op: 'ingest', stages: deepFreeze(stages), reread: deepFreeze(parsed.reread), totalMs: round(now() - start) };
+    const reread = deepFreeze(parsed.reread);
+    last = { op: 'ingest', stages: deepFreeze(stages), reread, totalMs: round(now() - start) };
     return state();
   }
 

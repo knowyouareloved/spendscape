@@ -317,7 +317,7 @@ test('quarantine: one entry per rejected row with line, raw text, reason and det
     ok(typeof REASONS[q.reason] === 'string' && REASONS[q.reason].length > 10, `REASONS explains ${q.reason}`);
     ok(typeof q.detail === 'string', 'detail is a string');
   }
-  eq(Object.keys(REASONS).sort(), ['bad_amount', 'bad_date', 'column_count', 'impossible_date', 'missing_amount', 'missing_date', 'unterminated_quote', 'zero_amount']);
+  eq(Object.keys(REASONS).sort(), ['bad_amount', 'bad_date', 'column_count', 'impossible_date', 'missing_amount', 'missing_date', 'not_completed', 'unterminated_quote', 'zero_amount']);
   // only descriptions of accepted rows reach the dictionary
   eq(r.dict, ['SHOP, WITH COMMA', 'SHOP 3', 'SHOP 5', 'two\nlines', 'say "hi"']);
 });
@@ -413,15 +413,18 @@ test('random junk: every row is accounted for exactly once, and chunking never c
   }
   ok(parsed === 400 && quarantined > 500 && accepted > 500, `the generator must produce both kinds of row (${accepted} accepted, ${quarantined} quarantined)`);
 });
-test('layouts: tab-delimited files, a Debit column with no Credit, both columns filled', () => {
+test('layouts: tab-delimited files, a Debit column with no Credit; divergence: v1 nets a row with both columns filled', () => {
   const tab = parseFile('tab.tsv', 'Date\tPayee\tAmount\n2026-01-01\tA, B\t-1.50');
   eq([tab.format.delimiter, rowsOf(tab)], ['\t', [{ date: '2026-01-01', description: 'A, B', amount: -1.5 }]]);
   const debitOnly = 'Date,Payee,Withdrawal\n2026-01-01,A,12.00\n2026-01-02,B,-3.00';
   eq(rowsOf(sameAsV1(debitOnly, 'debit only')).map(t => t.amount), [-12, -3]);
   const both = 'Date,Details,Debit,Credit\n2026-01-01,Fee and refund,10.00,2.50\n2026-01-02,Same,5.00,5.00';
   eq(v1(both).map(t => t.amount), [-7.5]);
-  const r = parseFile('both.csv', both);
-  eq([rowsOf(r).map(t => t.amount), reasons(r)], [[-7.5], ['3:zero_amount']]);
+  // an amount in both cells is not a movement in one direction: the row is shown, not netted
+  const r = parseFile('both.csv', `${both}\n2026-01-03,Coffee,4.50,0.00\n2026-01-04,Pay,0.00,90.00\n2026-01-05,Nothing,0.00,0.00`);
+  eq([rowsOf(r).map(t => t.amount), reasons(r)], [[-4.5, 90], ['2:bad_amount', '3:bad_amount', '6:zero_amount']]);
+  eq(r.quarantined[0].detail, '"10.00" under "Debit" and "2.50" under "Credit": the row does not say which way the money went');
+  eq(r.rowsRead, r.n + r.quarantined.length);
 });
 
 // ---- 4. what one file cannot decide: evidence, hints, notes ----
@@ -483,8 +486,8 @@ test('format says whether the decimal mark was proven; "-1,200" follows a hint o
 test('scanFile: evidence and needs, and resolve() under different hints without reading the text again', () => {
   const scan = scanFile('early.csv', US(0, 12));
   eq([scan.name, scan.bytes, scan.headers], ['early.csv', US(0, 12).length, ['Date', 'Description', 'Amount']]);
-  eq([scan.evidence, scan.needs], [{ dateOrder: null, yearPlace: null, decimal: '.', signFromType: null },
-    { dateOrder: true, yearPlace: false, decimal: false, signFromType: false }]);
+  eq([scan.evidence, scan.needs], [{ dateOrder: null, yearPlace: null, decimal: '.', signRule: null },
+    { dateOrder: true, yearPlace: false, decimal: false, signRule: false }]);
   const asDefault = plain(scan.resolve()), asUS = plain(scan.resolve({ dateOrder: 'mdy' }));
   eq(asDefault, plain(parseFile('early.csv', US(0, 12))));
   eq(asUS, plain(parseFile('early.csv', US(0, 12), { dateOrder: 'mdy' })));
@@ -493,9 +496,9 @@ test('scanFile: evidence and needs, and resolve() under different hints without 
   // rows that only one reading can hold are quarantined under the other, with the right count either way
   const mixed = scanFile('m.csv', 'Date,Description,Amount\n01/02/2026,a,-1\n02/03/2026,b,-2\n,c,-3');
   for (const hints of [undefined, { dateOrder: 'mdy' }]) { const r = mixed.resolve(hints); eq([r.rowsRead, r.n, reasons(r)], [3, 2, ['4:missing_date']]); }
-  eq(scanFile('iso.csv', 'Date,Description,Amount\n2026-01-05,a,-1').needs, { dateOrder: false, yearPlace: false, decimal: false, signFromType: false });
-  eq(scanFile('whole.csv', US(0, 28)).evidence, { dateOrder: 'mdy', yearPlace: null, decimal: '.', signFromType: null });
-  eq(scanFile('none.csv', 'Date,Description,Amount\n').evidence, { dateOrder: null, yearPlace: null, decimal: null, signFromType: null });
+  eq(scanFile('iso.csv', 'Date,Description,Amount\n2026-01-05,a,-1').needs, { dateOrder: false, yearPlace: false, decimal: false, signRule: false });
+  eq(scanFile('whole.csv', US(0, 28)).evidence, { dateOrder: 'mdy', yearPlace: null, decimal: '.', signRule: null });
+  eq(scanFile('none.csv', 'Date,Description,Amount\n').evidence, { dateOrder: null, yearPlace: null, decimal: null, signRule: null });
   throws(() => scanFile('odd.csv', 'foo,bar\n1,2'), /date column/i);
   // the streaming form: end() is the same scan, finish() uses the hints given at creation
   const text = US(0, 12);
@@ -607,10 +610,11 @@ test('a "Type" column gives the sign only when the file shows debits written wit
   // ... as are files whose type column never says debit, and credits-only files
   eq(rowsOf(parseFile('k.csv', [head, '1/25/2026,COFFEE,-4.50,Sale', '1/26/2026,PAID,100.00,Payment'].join('\n'))).map(t => t.amount), [-4.5, 100]);
   eq(rowsOf(parseFile('c.csv', [head, '1/25/2026,PAYROLL,1000.00,credit'].join('\n'))).map(t => t.amount), [1000]);
-  // debits both with and without a minus: no safe rule, so nothing is changed and the receipt says so
-  const both = parseFile('b.csv', [head, '1/25/2026,COFFEE,-4.50,debit', '1/26/2026,TEA,2.00,debit'].join('\n'));
-  eq([both.format.layout, rowsOf(both).map(t => t.amount)], ['amount', [-4.5, 2]]);
-  eq(both.format.notes, ['"Transaction Type" says debit on rows with and without a minus sign, so amounts were read as written']);
+  // debits both with and without a minus: a row the column calls a debit is money out either way,
+  // every other row is read as written, and the receipt says so
+  const both = parseFile('b.csv', [head, '1/25/2026,COFFEE,-4.50,debit', '1/26/2026,TEA,2.00,debit', '1/27/2026,PAY,9.00,credit', '1/28/2026,FEE,-1.00,fee'].join('\n'));
+  eq([both.format.layout, rowsOf(both).map(t => t.amount), reasons(both)], ['amount', [-4.5, -2, 9, -1], []]);
+  eq(both.format.notes, ['"Transaction Type" says debit on rows with and without a minus sign; all were read as money out']);
   // a long file, any chunking
   const long = [head, ...Array.from({ length: 70 }, (_, i) => `1/${1 + (i % 28)}/2026,SHOP ${i},${i + 1}.25,${i % 5 ? 'DEBIT' : 'CREDIT'}`)].join('\n');
   const whole = plain(parseFile('long.csv', long));

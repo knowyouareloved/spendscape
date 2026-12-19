@@ -21,8 +21,9 @@ the benchmark.
 - **Ingest parity holds only on clean input.** On messy input v1 is wrong, so the new
   parser deliberately disagrees, and each disagreement is a test named `divergence: …`
   that shows v1's answer next to the new one (`tests/ingest.test.js`). Examples: v1
-  loads `31/02/2026`, reads `12,500` as 12.50, loses every row after a stray quote, and
-  drops unusable rows without counting them.
+  loads `31/02/2026`, reads `12,500` as 12.50, loses every row after a stray quote,
+  drops unusable rows without counting them, and loads a row whose debit and credit cells
+  are both filled as the difference of the two (the engine quarantines it).
 
 Compute parity has a few named exceptions too, where v1 has a bug the kernels do not copy:
 a merchant whose key is literally `constructor` makes v1 throw, override values that are not
@@ -71,7 +72,7 @@ numeric two-pointer pass and the raw columns are identical for any import order.
 
 The headline is an identity, not a speed: **rows read = loaded + duplicates + quarantined**,
 for every file, always. A row that cannot be used is set aside with its line number, raw
-text and one of eight reason codes, and the page shows them.
+text and one of nine reason codes, and the page shows them.
 
 `rows read` is computed as accepted plus quarantined, so the identity cannot fail and is not
 the evidence. The evidence is that `rows read` equals an independent count of the data rows:
@@ -89,6 +90,13 @@ read two ways, lands rows in December and de-duplicates nothing, while both impo
 still agree with each other, so a commutativity test passes.
 
 Each file reports whether its date order and decimal mark were decided by its own rows.
+The same holds for where a two-digit year stands and for the sign rule: whether amounts are
+signed as written, take their sign from a `Type` column, or belong to a card statement that
+writes charges without a minus sign. A card statement is recognised only by something the
+file shows: a `Purchase` or `Sale` on an unsigned amount, a "payment, thank you" line with a
+minus where the other amounts mostly have none, credits marked `CR` beside unsigned charges, or
+the header row of an American Express, Apple Card or Discover export; the receipt says which. A file that only looks like one (no
+minus anywhere and a few payment lines) is read as one, says "assumed", and lends nothing.
 An undecided file borrows from decided files (same header row first; date order also from
 any decided day/month file), and when a later import settles an earlier file, that file is
 re-read and the ledger rebuilt, so grouping and order still cannot change the result. If
@@ -100,8 +108,8 @@ re-read them (a re-import of the same content shares them).
 
 ## 7. Why one worker and not a pool?
 
-At a million rows the whole pipeline takes about 2.3 seconds (parse 1,205 ms, merge 458 ms,
-categorise 375 ms, aggregates and detection 310 ms; BENCH.md), which would freeze the page, so
+At a million rows the whole pipeline takes about 2.3 seconds (parse 1,250 ms, merge 447 ms,
+categorise 347 ms, aggregates and detection 292 ms; BENCH.md), which would freeze the page, so
 all of it runs in one worker. A pool would not help: the aggregate stage is the smallest of
 the four, splitting it was slower in a one-off trial because the columns have to be copied,
 and GitHub Pages cannot send the COOP/COEP headers that SharedArrayBuffer needs. The worker
@@ -139,47 +147,69 @@ are ignored.
 
 Reading files:
 
-- Supported input is a CSV whose first row is a header with a date, a description and an
-  amount (or debit and credit) column, named in English or Spanish; a plain German export is
-  also in the tests. French headers, files with title lines above the header and files with
-  no header row are refused with the headers that were found.
+- Supported input is a CSV (comma, semicolon, tab or pipe) with a header row that names a
+  date, a description and an amount (or debit and credit) column in English or Spanish; the
+  plain German and French exports are also in the tests. Up to nine lines of title text above
+  the header are skipped and the receipt says so. Other languages and files with no header
+  row are refused with the headers that were found.
 - Which column is which is decided from the header row alone, so a constant `Description`
   beside a varying `Memo` stays the description, and a file whose `Merchant Name` is filled on
   card rows only shows the merchant name on those rows and the `Transaction Details` text on
-  the others.
+  the others. Looking at the rows would let two slices of one export choose differently.
 - When a file has two amount columns, the one named for the account's currency (`Billing
   Amount`, `Amount (USD)`, a plain `Amount`) is read and the receipt says how many rows of the
   other column differ; if the names do not tell them apart the leftmost is read.
 - An ambiguous file that is the only thing imported so far is read with the default
   (day/month/year; `1,234` as 1234) and flagged on its receipt. Its numbers change if a later
-  file proves the other reading; the page then says which file was read again.
+  file proves the other reading; the page then says which file was read again. A month/day
+  export with no day above 12, imported alone, cannot be told from a day/month one.
 - When decided files disagree (a month-first export from one bank, a day-first one from
   another, same header row), an undecided file falls back to the default, so importing the
   second bank can move rows of an earlier file to other months. The receipt and the notice
   line say so; nothing picks the "closer" lender.
 - A two-digit date such as `26/01/05` is read year-first only when a row of the file is a
   real date that way alone; otherwise the file is read by what its dates look like, is not
-  marked decided, lends its order to no other file, and its receipt says what was assumed. A
-  day/month file with two-digit years whose only telling row is dated more than a year ahead
-  (`15/01/28` in 2026) is read year-first, because that row is a real date only that way.
+  marked decided, lends its order to no other file, and its receipt says what was assumed. One
+  row dated years ahead (`15/01/28` in 2026) no longer turns a day/month file year-first: where
+  the years take fewer values than the days and most dates read with the year last, that row
+  is quarantined instead. A file too small to show that picture (`15/01/26` and `15/01/28`
+  alone) is still read year-first.
 - A two-digit year that would fall more than a year ahead, or before 1970, is quarantined as
   `bad_date` instead of being read as 19xx.
-- A `Type` column signs the amounts only when its words are known (debit/credit). An unsigned
-  card statement (Amex, Apple Card, `Purchase`/`Payment` words, a `CR` suffix on credits only)
-  still loads its charges as money in; a file of five or more rows with no money-out row says
-  so on its receipt, but a statement that also holds one signed row gets no note.
-- A `Type` export whose debit rows are written both with and without a minus is read as
-  written, so its unsigned debits load as money in. The receipt says so in amber.
-- A slice of a typed export that has no debit row, imported alone, is read as written; it is
-  corrected once a file with the same header settles the rule.
+- Card statements. A statement that writes charges without a minus sign is read as one only
+  when the file shows it (section 6). What stays out of reach: a file where every amount is
+  unsigned and no line is a "payment, thank you" loads its charges as money in, with a receipt
+  note when the file has five or more rows (`no row…` or `only N of M rows of this file were read as money out`); a file that is
+  only assumed to be a card statement lends that to no other file, so a slice of it without a
+  payment line is read as written; a slice that holds mostly refunds does not borrow the card
+  reading either, because a file borrows it only when at most half of its amounts carry a
+  minus that no word explains (otherwise a current account sharing the header row would be
+  turned upside down). `Sale` counts as a charge, so a seller's export with unsigned sales is
+  read as a card statement; the receipt says so. A "payment … thank you" or "pago … gracias"
+  line with a minus proves a card statement only where the amounts without a minus are at least
+  as many as those with a minus that nothing explains, because people write those words on
+  transfers; a current account of three or four rows can still meet that and be read upside
+  down, with the receipt saying why. And an account that only receives money (no minus
+  anywhere) with a few "payment received" lines is assumed to be a card statement: its income
+  loads as spending, and the receipt says "assumed".
+- Debit and credit columns whose credit cells are written with a minus (Citi's card export
+  writes payments that way) load those rows as money out, with a receipt note; nothing in one
+  row tells that convention from a reversed credit.
+- A `Type` column signs the amounts only when its words are known (debit/credit). A row it
+  calls a debit is money out however it is signed; a slice of a typed export that has no
+  debit row, imported alone, is read as written and corrected once a file with the same
+  header settles the rule.
 - An amount written with both parentheses and a minus sign, such as `(-5.00)`, is quarantined
   as `bad_amount`, because exports disagree on whether it means minus five or plus five.
   Letters next to an amount load only if they are `DR`, `CR` or a known currency code or
   abbreviation; anything else (`4.50 OUT`, `4.50 DEB`) is quarantined.
-- A row with both its debit and its credit cell filled is netted (credit minus debit), as in
-  the first version, not quarantined.
-- A `Status` or `State` column is not read, so rows marked reverted or declined load like any
-  other row.
+- A row with both its debit and its credit cell filled with a non-zero amount is quarantined
+  as `bad_amount`: it may be a totals line or a reversal, and the difference of the two cells
+  (what the first version loads) is neither.
+- A `Status`, `State` or `Estado` column is read for two things only. Rows marked declined,
+  reverted, failed, cancelled, rejected or voided are quarantined as `not_completed`. Rows
+  marked pending are loaded and counted on the receipt; if the bank later posts one with
+  another date or amount, both copies stay.
 - Identical rows on the same day from two different accounts (same date, description and
   amount in two files) are merged as duplicates, because a row's identity is its day,
   description and amount and nothing says which account a file belongs to; the receipt counts
@@ -211,7 +241,8 @@ Privacy, and how it is enforced:
   origin from the page or the worker, and on any stored key other than the category
   corrections and the display currency.
 - The strip's reason sentences come from the engine's module, so the page loads
-  `src/engine/ingest.js` on the main thread as well; the engine still runs in the worker.
+  `src/engine/ingest.js` and the reader modules it imports on the main thread as well; the
+  engine still runs in the worker.
 
 The page:
 
@@ -231,6 +262,9 @@ The page:
   renders it, inside its own cell.
 - The transactions search matches descriptions only, not dates or amounts.
 - A long import shows "Reading N files…" and no progress bar.
-- The browser test runs in Chrome only; Safari and Firefox are untested.
+- Browsers: the page was run in Chromium 158.0.8127.107, Firefox 155.0 and WebKit 26.6 (Playwright
+  1.63.0, Linux). WebKit there is Safari's engine, not Safari itself: Safari on macOS and iOS is
+  untested. CI runs Chrome only (`tests/browser.mjs`); `tests/xbrowser.mjs` covers Firefox and
+  WebKit by hand, because it needs Playwright and the project has no dependencies.
 - GitHub Pages publishes `main` whatever CI says: the tests gate the pull request, not the
   deploy.

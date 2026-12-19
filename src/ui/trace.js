@@ -58,6 +58,17 @@ export function moreLabel(shown, total, page = PAGE, fmtCount = defaultCount) {
   return `Show ${fmtCount(Math.min(page, total - shown))} more · ${fmtCount(shown)} of ${fmtCount(total)} shown`;
 }
 
+/**
+ * The element that gets the focus back when the sheet closes: the control that opened it when
+ * the caller names one that can take focus, otherwise whatever had the focus at that moment.
+ * The two differ in Safari on macOS, which does not focus a button on a mouse click, and for a
+ * click on a line whose button is inside it.
+ */
+export function focusReturnTarget(opener, active) {
+  const usable = opener && typeof opener.focus === 'function' && opener.isConnected !== false;
+  return (usable ? opener : active) ?? null;
+}
+
 // ---------- DOM ----------
 
 let sheet = null;      // the one dialog and its parts
@@ -125,18 +136,21 @@ function rowItem(row, fmtMoney) {
 }
 
 /**
- * openTrace({ label, value, computedAs, query, note }, { fetchRows, fmtMoney, fmtCount, totalRows, pageSize })
+ * openTrace({ label, value, computedAs, query, note }, { fetchRows, fmtMoney, fmtCount, totalRows, pageSize, opener })
  *   value       the figure on screen, a number: checked against the rows' sum, printed with fmtMoney
  *   note        optional sentence for values that are not a plain sum of the rows
  *   fetchRows   (query, { offset, limit }) → Promise<{ total, sum, rowsScanned, rows }>
  *   totalRows   optional size of the whole table, for "scanned X of T"
+ *   opener      optional element that gets the focus back when the sheet closes. Without it the
+ *               focused element is used, which is not always what was clicked: Safari on macOS
+ *               does not focus a button on a mouse click.
  */
 export function openTrace(spec, options) {
-  const { fetchRows, fmtMoney = String, fmtCount = defaultCount, totalRows, pageSize = PAGE } = options;
+  const { fetchRows, fmtMoney = String, fmtCount = defaultCount, totalRows, pageSize = PAGE, opener } = options;
   sheet ??= build();
   const { dialog, title, value, code, scan, check, status, rows, more, retry } = sheet;
   const my = ++token;
-  if (!dialog.open) trigger = document.activeElement;
+  if (!dialog.open) trigger = focusReturnTarget(opener, document.activeElement);
 
   title.textContent = spec.label;
   // With cents, so the headline is the same figure the check under it reproduces.

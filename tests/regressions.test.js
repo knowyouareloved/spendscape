@@ -2,7 +2,7 @@
 // that the other suites let through when it was planted in src/engine/ by hand.
 import { test, eq, ok } from './harness.js';
 import { parseFile, scanFile, createFileParser } from '../src/engine/ingest.js';
-import { mapColumns } from '../src/engine/columns.js';
+import { mapColumns, isPaymentToCard } from '../src/engine/columns.js';
 import { emptyLedger, mergeFile } from '../src/engine/ledger.js';
 import { createEngine } from '../src/engine/engine.js';
 import { loadTransactions } from '../src/csv.js';
@@ -132,8 +132,9 @@ test('a credit column keeps a minus sign that is written in it; a debit column i
   const mixed = parseFile('x.csv', 'Date,Payee,Withdrawal\n2026-01-01,A,12.00\n2026-01-02,B,-3.00');
   eq(centsOf(mixed), [-1200, -300]);
   eq(mixed.format.notes, ['"Withdrawal" holds amounts with and without a minus sign; all were read as money out']);
-  // both columns filled on one row still net out
-  eq(centsOf(parseFile('n.csv', 'Date,Details,Debit,Credit\n2026-01-01,Fee and refund,10.00,2.50')), [-750]);
+  // both columns filled on one row: not netted, set aside (a zero in the unused column is not "filled")
+  const filled = parseFile('n.csv', 'Date,Details,Debit,Credit\n2026-01-01,Fee and refund,10.00,2.50\n2026-01-02,FEE,10.00,0.00');
+  eq([centsOf(filled), reasons(filled)], [[-1000], ['2:bad_amount']]);
 });
 
 test('a row takes its description from the best-named column that it fills, whatever the other rows hold', () => {
@@ -511,7 +512,7 @@ test('a file with no money-out row says so, and a file with nothing accepted ask
   const empty = scanFile('empty.csv', 'Date,Description,Amount,Type\n');
   const allBad = scanFile('bad.csv', 'Date,Description,Amount,Type\n01/02/26,COFFEE,abc,DEBIT\n03/04/26,TEA,n/a,\n,X,1.50,DEBIT');
   for (const scan of [empty, allBad]) {
-    eq(scan.needs, { dateOrder: false, yearPlace: false, decimal: false, signFromType: false }, scan.name);
+    eq(scan.needs, { dateOrder: false, yearPlace: false, decimal: false, signRule: false }, scan.name);
     eq(scan.resolve().format.notes.filter(note => !note.startsWith('most cells')), [], scan.name);
   }
 });
@@ -535,4 +536,332 @@ test('a note names its lenders: one by name, two as "and 1 other file", more as 
   eq(noteWith([us('b.csv', 13, 20)]), `date order month/day/year taken from b.csv${why}`);
   eq(noteWith([us('b.csv', 13, 20), us('a.csv', 14, 22)]), `date order month/day/year taken from a.csv and 1 other file${why}`);
   eq(noteWith([us('b.csv', 13, 20), us('a.csv', 14, 22), us('c.csv', 15, 23)]), `date order month/day/year taken from a.csv and 2 other files${why}`);
+});
+
+// ---- bank layouts that used to load wrong: card statements, status, both sides, dates ----
+const amountsOf = r => centsOf(r).map(c => c / 100);
+const AS_CARD = 'read as a card statement: an amount without a minus sign is money out';
+
+test('a card statement with a Type column of Purchase / Payment is read as one, signed payments or not', () => {
+  const head = 'Transaction Date,Description,Category,Type,Amount';
+  // Apple Card style: purchases positive, payments negative
+  const signed = parseFile('card.csv', csv(head, ['01/15/2026,MERCADONA,Grocery,Purchase,42.10', '01/16/2026,NETFLIX,Other,Purchase,12.99',
+    '01/28/2026,ACH DEPOSIT,Payment,Payment,-500.00', '01/29/2026,AMAZON,Shopping,Credit,-19.99', '01/30/2026,INTEREST,Other,Interest,3.10']));
+  eq([amountsOf(signed), reasons(signed), signed.format.layout], [[-42.1, -12.99, 500, 19.99, -3.1], [], 'amount']);
+  eq(signed.format.notes, [`${AS_CARD} ("Type" says "Purchase" on amounts without a minus sign)`]);
+  // every amount unsigned: the words give the direction, and a row without one is a charge
+  const unsigned = parseFile('u.csv', csv(head, ['01/15/2026,MERCADONA,Grocery,Sale,42.10', '01/28/2026,PAID,Payment,Payment,500.00',
+    '01/29/2026,AMAZON,Shopping,Return,19.99', '01/30/2026,AMAZON,Shopping,Refund,5.00', '01/31/2026,LATE FEE,Fees,Fee,25.00']));
+  eq([amountsOf(unsigned), reasons(unsigned)], [[-42.1, 500, 19.99, 5, -25], []]);
+  eq(scanFile('card.csv', csv(head, ['01/15/2026,MERCADONA,Grocery,Purchase,42.10'])).evidence.signRule, 'card');
+  // a card export that signs its charges (Chase: Sale -42.10, Payment 500.00) is read as written, as before
+  const chase = parseFile('chase.csv', csv(head, ['01/15/2026,MERCADONA,Groceries,Sale,-42.10', '01/20/2026,Payment Thank You-Mobile,,Payment,500.00']));
+  eq([amountsOf(chase), chase.format.notes, scanFile('c.csv', csv(head, ['01/15/2026,MERCADONA,Groceries,Sale,-42.10'])).evidence.signRule],
+    [[-42.1, 500], [], 'written']);
+  // "Payment" alone proves nothing: in a current account it is money out
+  eq(scanFile('bank.csv', csv(head, ['01/15/2026,RENT,Bills,Payment,-900.00', '01/28/2026,SALARY,Income,Deposit,2000.00'])).evidence.signRule, null);
+});
+
+test('card statements without a Type column: known headers, a payment received, CR on credits only', () => {
+  // American Express: the header row is enough, even for a slice with no payment in it
+  const amex = parseFile('amex.csv', 'Date,Description,Card Member,Account #,Amount\n01/15/2026,MERCADONA,A HOLDER,-51009,42.10\n01/27/2026,REFUND AMAZON,A HOLDER,-51009,-19.99');
+  eq([amountsOf(amex), amex.format.notes], [[-42.1, 19.99], [`${AS_CARD} (the headers are those of an American Express export)`]]);
+  const apple = parseFile('apple.csv', 'Transaction Date,Clearing Date,Description,Merchant,Category,Type,Amount (USD),Purchased By\n01/15/2026,01/16/2026,MERCADONA 4421,Mercadona,Grocery,Other,42.10,A B');
+  eq([amountsOf(apple), apple.format.notes], [[-42.1], [`${AS_CARD} (the headers are those of an Apple Card export)`]]);
+  eq(mapColumns('Trans. Date,Post Date,Description,Amount,Category'.split(',')).card, 'Discover');
+  eq(mapColumns('Date,Description,Card Member,Debit,Credit'.split(',')).card, null, 'debit and credit columns say the direction themselves;');
+  // a plain file: "PAYMENT - THANK YOU" with a minus is a payment the card received
+  const plainCard = file('plain.csv', '2026-01-15,MERCADONA,42.10', '2026-01-20,ONLINE PAYMENT - THANK YOU,-500.00', '2026-01-22,REFUND AMAZON,-19.99');
+  eq([amountsOf(plainCard), plainCard.format.notes], [[-42.1, 500, 19.99], [`${AS_CARD} (payments to the card are written with a minus sign)`]]);
+  const spanish = parseFile('es.csv', 'Fecha;Concepto;Importe\n15/01/2026;MERCADONA;42,10\n20/01/2026;SU PAGO - GRACIAS;-500,00');
+  eq(amountsOf(spanish), [-42.1, 500]);
+  // a "Category" of "Payments and Credits" says the same as the description
+  const byCategory = parseFile('cat.csv', 'Date,Description,Amount,Category\n01/15/2026,MERCADONA,42.10,Supermarkets\n01/20/2026,DIRECTPAY FULL BALANCE,-500.00,Payments and Credits');
+  eq(amountsOf(byCategory), [-42.1, 500]);
+  // the same payment written as money in, next to signed charges, is an ordinary signed file
+  const signed = file('signed.csv', '2026-01-15,MERCADONA,-42.10', '2026-01-20,PAYMENT THANK YOU,500.00');
+  eq([amountsOf(signed), signed.format.notes, scanFile('s.csv', csv(H, ['2026-01-15,MERCADONA,-42.10', '2026-01-20,PAYMENT THANK YOU,500.00'])).evidence.signRule],
+    [[-42.1, 500], [], 'written']);
+  // credits marked CR, nothing else signed: the unmarked amounts are the charges
+  const marked = file('cr.csv', '2026-01-15,MERCADONA,42.10', '2026-01-28,PAYMENT,"2,650.00 CR"', '2026-01-29,NETFLIX,12.99');
+  eq([amountsOf(marked), marked.format.notes], [[-42.1, 2650, -12.99], [`${AS_CARD} (credits are marked CR and no other amount has a sign)`]]);
+  // DR and CR both marked, or a minus somewhere: every cell says its own sign, nothing is turned round
+  eq(amountsOf(file('both.csv', '2026-01-15,A,42.10 DR', '2026-01-28,B,50.00 CR', '2026-01-29,C,7.00')), [-42.1, 50, 7]);
+  eq(amountsOf(file('minus.csv', '2026-01-15,A,-42.10', '2026-01-28,B,50.00 CR', '2026-01-29,C,7.00')), [-42.1, 50, 7]);
+});
+
+test('"Debit" and "Credit" columns of ticks beside an amount column give the sign', () => {
+  const head = 'Date,Description,Amount,Debit,Credit';
+  const r = parseFile('flags.csv', csv(head, ['2026-01-15,MERCADONA,42.10,Y,', '2026-01-16,NETFLIX,12.99,Yes,', '2026-01-28,ACME,2650.00,,X']));
+  eq([amountsOf(r), reasons(r), r.format.layout, r.format.notes], [[-42.1, -12.99, 2650], [], 'amount-type', []]);
+  // a row with no tick, or two, is not guessed
+  const odd = parseFile('odd.csv', csv(head, ['2026-01-15,MERCADONA,42.10,Y,', '2026-01-16,WHO KNOWS,12.99,,', '2026-01-17,BOTH,5.00,Y,Y', '2026-01-28,ACME,2650.00,,Y']));
+  eq([amountsOf(odd), reasons(odd)], [[-42.1, 2650], ['3:bad_amount', '4:bad_amount']]);
+  eq(odd.quarantined[0].detail, 'the amounts in this file take their sign from "Debit" and "Credit", and "" does not say money in or money out');
+  // amounts under "Debit" and "Credit" are not ticks: such a file is read from its amount column as before
+  const numbers = parseFile('n.csv', csv(head, ['2026-01-15,MERCADONA,-42.10,42.10,', '2026-01-28,ACME,2650.00,,2650.00']));
+  eq([amountsOf(numbers), numbers.format.layout], [[-42.1, 2650], 'amount']);
+});
+
+test('a file that only looks like a card statement is read as one, says it is assumed, and yields to proof', () => {
+  const rows = ['2026-01-15,MERCADONA,42.10', '2026-01-16,NETFLIX,12.99', '2026-01-20,ONLINE PAYMENT - THANK YOU,500.00', '2026-01-22,IKEA,19.99'];
+  const text = csv(H, rows);
+  const scan = scanFile('card.csv', text);
+  eq([scan.evidence.signRule, scan.needs.signRule], [null, true]);
+  const alone = scan.resolve();
+  eq(amountsOf(alone), [-42.1, -12.99, 500, -19.99]);
+  eq(alone.format.notes, ['assumed to be a card statement, so an amount without a minus sign was read as money out: '
+    + 'no amount has a minus sign and 1 of the 4 rows is a payment to the card']);
+  // half the rows are payments: not a card statement, and nothing else in the file says so
+  eq(amountsOf(file('half.csv', rows[0], rows[2])), [42.1, 500]);
+  // a file with the same headers that proves amounts are signed settles it, in either import order
+  const signed = { name: 'signed.csv', text: csv(H, ['2026-02-15,MERCADONA,-42.10', '2026-02-20,PAYMENT THANK YOU,500.00']) };
+  for (const order of [[{ name: 'card.csv', text }, signed], [signed, { name: 'card.csv', text }]]) {
+    const s = importAll(order);
+    eq([s.results.summary.income, s.results.summary.expenses], [1075.08, 42.1]);
+  }
+  const engine = createEngine();
+  engine.ingest([{ name: 'card.csv', text }]);
+  eq(engine.ingest([signed]).run.reread, { count: 1, changed: ['card.csv'] });
+});
+
+test('slices of a card export are read alike in any order and grouping, and a current account is left alone', () => {
+  const rows = ['2026-01-05,MERCADONA,42.10', '2026-01-06,NETFLIX,12.99', '2026-01-09,IKEA,100.00', '2026-01-12,REFUND AMAZON,-19.99',
+    '2026-01-20,ONLINE PAYMENT - THANK YOU,-500.00', '2026-01-21,UBER,12.00', '2026-01-25,CAFE,4.50'];
+  const whole = { name: 'whole.csv', text: csv(H, rows) };
+  // the first slice holds no payment, so nothing in it says what it is
+  const slices = [[0, 4], [3, 6], [5, 7]].map(([from, to], k) => ({ name: `s${k}.csv`, text: csv(H, rows.slice(from, to)) }));
+  const view = s => [s.run.ledger.rows, s.run.ledger.checksum, s.results.summary.income, s.results.summary.expenses, s.run.quarantine.total];
+  const expected = view(importAll([whole]));
+  eq(expected.slice(2), [519.99, 171.59, 0]);
+  for (const order of orders(slices)) {
+    eq(view(importAll(order)), expected, `${order.map(f => f.name)} in one call;`);
+    const engine = createEngine();
+    let s;
+    for (const f of order) s = engine.ingest([f]);
+    eq(view(s), expected, `${order.map(f => f.name)} one by one;`);
+    eq(s.run.files.find(f => f.name === 's0.csv').format.notes, [`${AS_CARD}, as in s1.csv`]);
+    const again = engine.ingest(order);
+    eq([view(again), again.run.files.slice(-3).map(f => f.loaded)], [expected, [0, 0, 0]], 're-import adds nothing;');
+  }
+  // alone, the slice without a payment is read as written, and its receipt says what that may mean
+  const lone = importAll([slices[0]]);
+  eq([lone.results.summary.income, lone.results.summary.expenses], [155.09, 19.99]);
+  // a current account with the same header row has more amounts with a minus than without: it does not borrow
+  const bank = { name: 'bank.csv', text: csv(H, ['2026-01-05,RENT,-900.00', '2026-01-06,GAS,-40.00', '2026-01-28,SALARY,2000.00']) };
+  const mixed = importAll([whole, bank]);
+  eq([mixed.results.summary.income, mixed.results.summary.expenses, mixed.run.files[1].format.notes], [2519.99, 1111.59, []]);
+  eq(scanFile(bank.name, bank.text).needs.signRule, false);
+  // two files with these headers that prove opposite things: the open slice goes back to "as written" and says why
+  const signed = { name: 'signed.csv', text: csv(H, ['2026-02-15,MERCADONA,-42.10', '2026-02-20,PAYMENT THANK YOU,500.00']) };
+  const split = importAll([slices[0], whole, signed]);
+  eq(split.run.files[0].format.notes, ['amounts read as written: the other files with these headers disagree on how amounts are signed']);
+});
+
+test('a file with hardly any money out says so on its receipt', () => {
+  const rows = Array.from({ length: 12 }, (_, i) => `2026-01-${p2(i + 1)},SHOP ${i},${i ? '' : '-'}${i + 1}.00`);
+  eq(parseFile('few.csv', csv(H, rows)).format.notes, ['only 1 of the 12 rows of this file was read as money out: '
+    + 'if it is a card statement that writes charges without a minus sign, they are counted as income here']);
+  eq(parseFile('fine.csv', csv(H, [...rows, '2026-01-20,RENT,-900.00'])).format.notes, [], 'two in thirteen is an ordinary account;');
+});
+
+test('a Type export that writes debits with and without a minus: slices and the whole agree', () => {
+  const head = 'Date,Description,Amount,Type';
+  const rows = ['2026-01-05,COFFEE,-4.50,DEBIT', '2026-01-06,TEA,2.00,DEBIT', '2026-01-07,SALARY,2000.00,CREDIT', '2026-01-08,BOOK,12.00,DEBIT'];
+  const whole = { name: 'whole.csv', text: csv(head, rows) };
+  const view = s => [s.run.ledger.rows, s.run.ledger.checksum, s.results.summary.income, s.results.summary.expenses, s.run.quarantine.total];
+  const expected = view(importAll([whole]));
+  eq(expected.slice(2), [2000, 18.5, 0]);
+  const slices = [[0, 2], [1, 3], [2, 4]].map(([from, to], k) => ({ name: `s${k}.csv`, text: csv(head, rows.slice(from, to)) }));
+  for (const order of orders(slices)) eq(view(importAll(order)), expected, `${order.map(f => f.name)};`);
+});
+
+test('a Status column: declined and reverted rows are set aside, pending rows are loaded and counted', () => {
+  const head = 'Date,Description,Amount,State';
+  const r = parseFile('rev.csv', csv(head, ['2026-01-15,COFFEE,-4.50,COMPLETED', '2026-01-16,HOTEL HOLD,-500.00,REVERTED', '2026-01-17,TAXI,-12.00,PENDING',
+    '2026-01-18,SHOP,-99.99,Declined', '2026-01-19,TEA,-2.00,', '2026-01-20,FAILED TOPUP,abc,FAILED']));
+  eq([amountsOf(r), reasons(r)], [[-4.5, -12, -2], ['3:not_completed', '5:not_completed', '7:not_completed']]);
+  eq(r.quarantined[0].detail, 'the row is marked "REVERTED" under "State"');
+  eq(r.format.notes, ['1 row is marked pending under "State" and loaded like the others; a later export may show them again with another date or amount']);
+  eq(r.rowsRead, r.n + r.quarantined.length);
+  const es = parseFile('es.csv', 'Fecha;Concepto;Importe;Estado\n15/01/2026;CAFE;-4,50;Liquidado\n16/01/2026;HOTEL;-500,00;Rechazada');
+  eq([amountsOf(es), reasons(es)], [[-4.5], ['3:not_completed']]);
+  // a column of that name with other words in it changes nothing
+  const us = parseFile('us.csv', 'Date,Description,Amount,State\n2026-01-15,COFFEE,-4.50,CA\n2026-01-16,TEA,-2.00,NY');
+  eq([amountsOf(us), us.format.notes], [[-4.5, -2], []]);
+  eq([mapColumns(head.split(',')).status, mapColumns(H.split(',')).status], [3, -1]);
+});
+
+test('a day/month file with two-digit years is not read year-first because of one row dated years ahead', () => {
+  const at2026 = { currentYear: 2026 };
+  const dates = r => Array.from(r.day, iso);
+  const yy = rows => csv(H, rows);
+  const stray = parseFile('uk.csv', yy(['15/01/26,a,-1', '16/01/26,b,-2', '17/01/26,c,-3', '15/01/28,e,-5']), at2026);
+  eq([dates(stray), reasons(stray), stray.format.dateOrder], [['2026-01-15', '2026-01-16', '2026-01-17'], ['5:bad_date'], 'dmy']);
+  eq(scanFile('uk.csv', yy(['15/01/26,a,-1', '16/01/26,b,-2', '17/01/26,c,-3', '15/01/28,e,-5']), at2026).evidence.yearPlace, null);
+  // a year-first file is still proven by the rows that read no other way, few as they are
+  const jp = parseFile('jp.csv', yy(['26/01/05,a,-1', '26/01/13,b,-2', '26/02/03,c,-3', '26/03/31,d,-4']), at2026);
+  eq([dates(jp), reasons(jp)], [['2026-01-05', '2026-01-13', '2026-02-03', '2026-03-31'], []]);
+  // ... and so is one whose every row falls on the same day of the month
+  const rent = parseFile('rent.csv', yy(['25/12/31,a,-1', '26/01/31,b,-2']), at2026);
+  eq(dates(rent), ['2025-12-31', '2026-01-31']);
+});
+
+test('dates with the month as a word, and eight digits in a row', () => {
+  const dateOf = cell => { const r = parseFile('d.csv', `${H}\n"${cell}",x,-1`, { currentYear: 2026 }); return r.n ? iso(r.day[0]) : reasons(r)[0]; };
+  eq(['05 Jan 2026', '5 January 2026', '05-Jan-2026', '05/ENE/2026', '5 de enero de 2026', '05 Jan 26', '5. Januar 2026', '5 janv. 2026',
+    'Jan 5, 2026', 'January 5 2026', '05 Jan 2026 10:30'].map(dateOf), Array(11).fill('2026-01-05'));
+  eq(['31 Feb 2026', '05 Foo 2026', 'Jan 2026', '05 Jan', 'Jan 5, 26', '05 Jan 2026 x', '05 Jan 28'].map(dateOf),
+    ['2:impossible_date', '2:bad_date', '2:bad_date', '2:bad_date', '2:bad_date', '2:bad_date', '2:bad_date']);
+  eq(['20260105', '05012026', '20260105 10:30'].map(dateOf), Array(3).fill('2026-01-05'));
+  eq(['2026010', '202601055', '20261305', '20260231'].map(dateOf), ['2:bad_date', '2:bad_date', '2:bad_date', '2:impossible_date']);
+  // the word settles day and month, so such a file is decided and asks for nothing
+  const named = scanFile('uk.csv', csv(H, ['05 Jan 2026,a,-1', '06 Feb 2026,b,-2']));
+  eq([named.evidence.dateOrder, named.needs.dateOrder, named.resolve().format.notes], ['dmy', false, []]);
+  eq(scanFile('us.csv', csv(H, ['"Jan 5, 2026",a,-1'])).evidence.dateOrder, 'mdy');
+  // eight digits that are not year-month-day follow the file's order of day and month
+  const compact = parseFile('c.csv', csv(H, ['05012026,a,-1', '25012026,b,-2']));
+  eq([Array.from(compact.day, iso), compact.format.dateOrder], [['2026-01-05', '2026-01-25'], 'dmy']);
+  // a named date in a file of numeric ones is read whatever the order of the others
+  const mixed = parseFile('m.csv', csv(H, ['2026-01-05,a,-1', '06 Jan 2026,b,-2', '01/07/2026,c,-3']));
+  eq([Array.from(mixed.day, iso), reasons(mixed)], [['2026-01-05', '2026-01-06'], ['4:bad_date']]);
+});
+
+test('headers that used to be refused: title lines above them, pipes, French, three bank exports', () => {
+  const titled = parseFile('t.csv', `Account statement 2026\nAccount: 1234\n\n${H}\n2026-01-05,COFFEE,-4.50\n2026-01-06,TEA,abc`);
+  eq([amountsOf(titled), reasons(titled), [...titled.line], titled.rowsRead], [[-4.5], ['6:bad_amount'], [5], 2]);
+  eq(titled.format.notes, ['2 lines of text above the header row were not read as rows']);
+  // a file with no header at all is refused as before, for what its first line lacks
+  let message = '';
+  try { parseFile('none.csv', 'foo,bar\n1,2\n3,4'); } catch (e) { message = e.message; }
+  eq(message, 'Could not find a date column. Expected a header like "Date". The headers in none.csv are: "foo", "bar".');
+  // ... however long it is: the search stops after ten lines, and the chunks it arrives in do not matter
+  const long = `title\n${Array.from({ length: 12 }, (_, i) => `x${i},y`).join('\n')}\n${H}\n2026-01-05,COFFEE,-4.50`;
+  for (const size of [1, 7, 1000]) {
+    const parser = createFileParser('long.csv');
+    for (let at = 0; at < long.length; at += size) parser.push(long.slice(at, at + size));
+    let refused = '';
+    try { parser.finish(); } catch (e) { refused = e.message; }
+    eq(refused, 'Could not find a date column. Expected a header like "Date". The headers in long.csv are: "title".');
+  }
+  const piped = parseFile('p.csv', 'Date|Description|Amount\n2026-01-05|COFFEE, LARGE|-4.50');
+  eq([piped.format.delimiter, descriptionsOf(piped), amountsOf(piped)], ['|', ['COFFEE, LARGE'], [-4.5]]);
+  const fr = parseFile('fr.csv', 'Date;Libellé;Débit;Crédit\n05/01/2026;CARTE CARREFOUR;42,10;\n28/01/2026;VIREMENT SALAIRE;;2650,00');
+  eq([descriptionsOf(fr), amountsOf(fr)], [['CARTE CARREFOUR', 'VIREMENT SALAIRE'], [-42.1, 2650]]);
+  eq(amountsOf(parseFile('fr2.csv', 'Date opération;Libellé;Montant\n15/01/2026;CARTE CARREFOUR;-42,10')), [-42.1]);
+  const columns = h => { const m = mapColumns(h.split(';')); return [m.date, m.descriptions, m.amount]; };
+  eq(columns('Date;Counter Party;Reference;Type;Amount (GBP);Balance (GBP);Spending Category;Notes'), [0, [1], 4], 'Starling;');
+  eq(columns('Fecha;Fecha valor;Movimiento;Más datos;Importe;Saldo'), [0, [2], 4], 'CaixaBank;');
+  eq(columns('F. VALOR;CATEGORÍA;SUBCATEGORÍA;DESCRIPCIÓN;COMENTARIO;IMAGEN;IMPORTE (€);SALDO (€)'), [0, [3], 6], 'ING Spain;');
+  // "Movimiento" and "Counterparty" stay second to a header that says description
+  eq(columns('Fecha;F.Valor;Concepto;Movimiento;Importe;Divisa;Disponible;Divisa;Observaciones').slice(1), [[2, 3], 4]);
+  eq(columns('Date;Name / Description;Account;Counterparty;Code;Debit/credit;Amount (EUR)').slice(1), [[1, 3], 6]);
+  // the yen sign that is a letter is a currency like any other
+  eq(amountsOf(parseFile('jp.csv', `${H}\n2026/01/05,SEVEN ELEVEN,-680円\n2026/01/06,SALARY,"320,000円"`)), [-680, 320000]);
+});
+
+// ---- found by the release patrol ----
+
+test('one transfer that says "pago ... gracias" does not turn a current account into a card statement', () => {
+  // Bizum and Zelle memos are free text; most amounts of the account have a minus, so it is not a card
+  const account = ['05/01/2026;MERCADONA MADRID;-42,10', '13/01/2026;NETFLIX.COM;-12,99',
+    '15/01/2026;BIZUM PAGO CENA GRACIAS;-20,00', '28/01/2026;NOMINA ACME SL;2.650,00',
+    '03/02/2026;ALQUILER PISO;-1.234,56', '14/02/2026;CAFE BAR;-4,50'];
+  const es = parseFile('es.csv', csv('Fecha;Concepto;Importe', account));
+  eq([amountsOf(es), es.format.notes], [[-42.1, -12.99, -20, 2650, -1234.56, -4.5], []]);
+  const scan = scanFile('es.csv', csv('Fecha;Concepto;Importe', account));
+  eq([scan.evidence.signRule, scan.needs.signRule], [null, false], 'it proves nothing and borrows nothing;');
+  const zelle = '2026-01-15,ZELLE PAYMENT TO JOHN THANK YOU FOR DINNER,-20.00';
+  const en = file('en.csv', '2026-01-05,TESCO,-42.10', zelle, '2026-01-16,RENT,-900.00', '2026-01-28,SALARY,2650.00');
+  eq(amountsOf(en), [-42.1, -20, -900, 2650]);
+  // ... and it lends nothing: a second export with the same headers stays as written too
+  const first = { name: 'en.csv', text: csv(H, ['2026-01-05,TESCO,-42.10', zelle, '2026-01-16,RENT,-900.00']) };
+  const later = { name: 'later.csv', text: csv(H, ['2026-03-05,TESCO,-10.00', '2026-03-28,SALARY,2650.00']) };
+  const both = importAll([first, later]);
+  eq([both.results.summary.income, both.results.summary.expenses], [2650, 972.1]);
+  // a card statement is still one: its charges have no minus, the payment and a refund do
+  const card = file('card.csv', '2026-01-15,MERCADONA,42.10', '2026-01-16,NETFLIX,12.99',
+    '2026-01-20,PAYMENT - THANK YOU,-500.00', '2026-01-22,REFUND AMAZON,-19.99');
+  eq(amountsOf(card), [-42.1, -12.99, 500, 19.99]);
+});
+
+test('a slice of a typed export is not proven signed by a credit row that has a minus', () => {
+  // the whole export signs by its Type column and sets "CREDIT,-5.00" aside (two signs); so must the slice
+  const head = 'Posted Date,Payee,Type,Amount';
+  const rows = ['01/15/2026,MERCADONA,DEBIT,42.10', '01/20/2026,PAYMENT - THANK YOU,CREDIT,500.00',
+    '01/21/2026,REVERSAL,CREDIT,-5.00'];
+  const whole = { name: 'whole.csv', text: csv(head, rows) };
+  const slice = { name: 'slice.csv', text: csv(head, rows.slice(1)) };
+  eq(scanFile('slice.csv', slice.text).evidence.signRule, null);
+  for (const order of [[whole, slice], [slice, whole]]) {
+    const s = importAll(order);
+    const { income, expenses } = s.results.summary;
+    eq([s.run.ledger.rows, s.run.quarantine.total, income, expenses], [2, 2, 500, 42.1]);
+  }
+});
+
+test('a very long description full of "payment" is checked for a card payment in linear time', () => {
+  const long = 'payment '.repeat(60000);   // 480,000 characters, and never a "thank you"
+  const thanks = 'thank you '.repeat(60000);
+  const started = Date.now();
+  const r = file('long.csv', `2026-01-05,${long},-1.00`, `2026-01-06,${thanks},-2.00`, '2026-01-07,PAYMENT THANK YOU,3.00');
+  ok(Date.now() - started < 1500, `reading took ${Date.now() - started} ms`);
+  eq(amountsOf(r), [-1, -2, 3]);
+  const said = ['PAYMENT - THANK YOU', 'Thank you for your payment', 'PAGO RECIBIDO', 'PYMT RECEIVED',
+    'EPAYMENT THANK YOU', 'THANK YOU', 'PAYMENT'];
+  eq(said.map(isPaymentToCard), [true, true, true, true, false, false, false]);
+});
+
+test('a "Status" column is read for declined rows also when a "State" column stands before it', () => {
+  const head = 'Date,Description,City,State,Status,Amount';
+  eq(mapColumns(head.split(',')).status, 4);
+  const rows = ['2026-01-05,TESCO,FRESNO,CA,Posted,-42.10', '2026-01-06,SHELL,ALBANY,NY,Declined,-12.10'];
+  const r = parseFile('s.csv', csv(head, rows));
+  eq([amountsOf(r), reasons(r)], [[-42.1], ['3:not_completed']]);
+  // alone, "State" is still read: Revolut writes REVERTED there
+  eq(mapColumns('Date,Description,State,Amount'.split(',')).status, 2);
+});
+
+// ---- gaps found by hand-run mutation testing of the sign rule and the header search ----
+
+test('a current account with a "Type" column is not turned upside down by a card export with the same headers', () => {
+  // the card export proves CARD; the account has the column but most of its amounts have a minus
+  const head = 'Date,Description,Type,Amount';
+  const card = { name: 'card.csv', text: csv(head, ['2026-01-05,AMAZON,Purchase,42.10', '2026-01-06,SHELL,Purchase,30.00',
+    '2026-01-07,PAYMENT,Payment,-72.10']) };
+  const account = { name: 'account.csv', text: csv(head, ['2026-02-05,MERCADONA,POS,-42.10', '2026-02-06,RENT,TRANSFER,-900.00',
+    '2026-02-07,GYM,POS,-30.00', '2026-02-28,SALARY,TRANSFER,2650.00']) };
+  for (const order of [[card, account], [account, card]]) {
+    const s = importAll(order);
+    eq([s.results.summary.income, s.results.summary.expenses], [2722.1, 1044.2]);
+  }
+});
+
+test('payment lines with and without a minus in one file prove nothing about its signs', () => {
+  const scan = scanFile('mixed.csv', csv(H, ['2026-01-05,AMAZON,42.10', '2026-01-06,NETFLIX,12.99',
+    '2026-01-07,PAYMENT - THANK YOU,-500.00', '2026-01-08,PAYMENT RECEIVED,20.00', '2026-01-09,SHELL,30.00']));
+  eq(scan.evidence.signRule, null);
+});
+
+test('card exports known by their headers: one more column, or debit and credit columns, and it is not that export', () => {
+  const discover = 'Trans. Date,Post Date,Description,Amount,Category';
+  const rows = ['01/15/2026,01/16/2026,AMAZON,42.10,Shopping', '01/17/2026,01/18/2026,SHELL,30.00,Gas'];
+  eq(amountsOf(parseFile('d.csv', csv(discover, rows))), [-42.1, -30]);
+  eq(amountsOf(parseFile('d2.csv', csv(`${discover},Memo`, rows.map(row => `${row},`)))), [42.1, 30]);
+  eq(mapColumns('Date,Description,Card Member,Amount,Debit,Credit'.split(',')).card, null);
+});
+
+test('a "Category" column that says "Purchases" does not make a file a card statement', () => {
+  // banks file refunds and income under such categories too; only a type column may say "purchase"
+  const r = parseFile('c.csv', csv('Date,Description,Category,Amount',
+    ['2026-01-05,AMAZON,Purchases,42.10', '2026-01-06,SALARY,Income,2650.00', '2026-01-07,RENT,Housing,-900.00']));
+  eq([amountsOf(r), r.format.notes], [[42.1, 2650, -900], []]);
+});
+
+test('nine lines of title text above the header are skipped, ten are not', () => {
+  const titled = lines => `${Array.from({ length: lines }, (_, k) => `Title line ${k + 1}`).join('\n')}\n${H}\n2026-01-05,COFFEE,-4.50`;
+  eq(amountsOf(parseFile('nine.csv', titled(9))), [-4.5]);
+  let refused = '';
+  try { parseFile('ten.csv', titled(10)); } catch (e) { refused = e.message; }
+  ok(refused.includes('Could not find'), refused);
 });

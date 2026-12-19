@@ -10,6 +10,9 @@
 //     (see `primary` below);
 //   - debit/credit marker: the first candidate whose cell says a direction ("Dr/Cr" when the
 //     "Type" column says POS or ATM).
+// The same holds for the columns that are read beside the three a statement needs: a "Status"
+// column, a "Category" column, and the header sets of a few card exports that write charges
+// without a minus sign (see `card` below).
 //
 // Every header is folded (accents off, lower case, punctuation to spaces) and scored per
 // role; the best score wins and ties go to the leftmost column. What the scores encode:
@@ -29,19 +32,20 @@
 // shows both answers side by side.
 //
 // Languages: English and Spanish header names, plus the plain German export
-// (Buchungstag;Verwendungszweck;Betrag). Anything else is refused with the headers named.
+// (Buchungstag;Verwendungszweck;Betrag) and the plain French one (Date;Libellé;Montant, or
+// Débit and Crédit). Anything else is refused with the headers named.
 
 const wordSet = list => new Set(list.split('|'));
 
 /** A header or cell reduced to lower-case ASCII words: "Fecha Operación" → "fecha operacion". */
-export const fold = text => text.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase()
+export const fold = text => text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
   .replace(/[^a-z0-9]+/g, ' ').trim();
 
 // ---- names per role ----------------------------------------------------------------------
 
 const DATE_NAMES = wordSet('date|transaction date|trans date|fecha|fecha operacion|fecha de operacion'
   + '|fecha de la operacion|datum|buchungstag|buchungsdatum|booking date|posting date|posted date'
-  + '|date posted|posted|booking');
+  + '|date posted|posted|booking|f valor|f operacion|date operation|date de l operation');
 // The pattern v1 uses, kept so every date header v1 accepts is still accepted.
 const DATE_START = /^(transaction\s*)?(date|fecha|datum|posted|booking)/;
 const DATE_WORDS = wordSet('date|fecha|datum');
@@ -50,10 +54,16 @@ const NOT_A_DATE = wordSet('account|acct|number|no|ref|reference|currency|amount
 
 const DESCRIPTION_NAMES = new Map([
   ...scored(6, 'description|descripcion|desc|transaction description|concepto|concept|merchant'
-    + '|merchant name|payee|payee name|narrative|verwendungszweck'),
+    + '|merchant name|payee|payee name|narrative|verwendungszweck|libelle|libelle operation'
+    + '|libelle de l operation'),
   ...scored(5, 'details|transaction details|detalle|detalles'),
   ...scored(4.5, 'name'),
-  ...scored(4, 'memo'),
+  // "Movimiento" names the row in a CaixaBank export and its kind ("Pago con tarjeta") in a
+  // BBVA one, where "Concepto" stands beside it and wins.
+  ...scored(4, 'memo|movimiento'),
+  // who the money went to: the description where nothing describes the row ("Counter Party,
+  // Reference" in a Starling export), second to any header that says description
+  ...scored(2.5, 'counter party|counterparty'),
 ]);
 const DESCRIPTION_STEM = /^(desc|merchant|payee|concept|detail|narrat|memo)/;
 // The pattern v1 uses: the last resort, so a file v1 could map is still mapped.
@@ -66,8 +76,8 @@ const DESCRIPTION_ALTERNATIVE = 2;
 
 // The usual names of the amount column, and looser ones that lose to them ("Value" next to
 // "Amount" is something else).
-const AMOUNT_NAMES = wordSet('amount|amounts|amt|importe|betrag|monto');
-const AMOUNT_WORDS = wordSet('amount|amounts|amt|importe|value|valor|betrag|sum|summe|monto');
+const AMOUNT_NAMES = wordSet('amount|amounts|amt|importe|betrag|monto|montant');
+const AMOUNT_WORDS = wordSet('amount|amounts|amt|importe|value|valor|betrag|sum|summe|monto|montant');
 // Next to another amount column these say "in the merchant's currency" / "in the account's".
 const FOREIGN_AMOUNT = wordSet('original|foreign|transaction|local|instructed|source|merchant|exchange');
 const ACCOUNT_AMOUNT = wordSet('billing|billed|settled|settlement|posted|home|base');
@@ -94,6 +104,56 @@ const TYPE_NAMES = wordSet('type|tipo|transaction type|trans type|tran type|txn 
 const SAYS_OUT = wordSet('debit|dr|db|d|withdrawal|cargo|debito|out|retiro|salida|egreso|money out|paid out');
 const SAYS_IN = wordSet('credit|cr|c|deposit|abono|credito|in|deposito|entrada|ingreso|money in|paid in');
 
+
+// Words of a card statement. They are weaker than debit and credit: "Payment" is money in on
+// a card and money out of a current account, and a seller's export says "Sale" for money in.
+// So they never sign a row by themselves; they count as evidence of how a file writes its
+// charges, and sign rows only in a file that is read as a card statement (sign-rule.js).
+const SAYS_CHARGE = wordSet('purchase|purchases|sale|sales|compra|compras');
+const SAYS_PAID_BACK = wordSet('payment|payments|pago|pagos|refund|refunds|return|returns|devolucion'
+  + '|devoluciones|reembolso|reembolsos');
+// Phrases only a card statement uses for a payment it received, in a type or category cell
+// and in a description.
+const SAYS_PAYMENT_RECEIVED = wordSet('payments and credits|payment credit|payments credits'
+  + '|payment thank you|payment received|pago recibido');
+// A payment word followed by thanks or "received", or thanks followed by a payment word. Each
+// word is searched for on its own: one pattern with ".*" between the two starts again at every
+// "payment" of a description that never says thanks, which is quadratic in its length.
+// (The two words may also stand on different lines of a cell that holds a line break.)
+const PAYMENT_WORD = /\b(?:payment|pymt|pmt|pago)\b/i;
+const THANKS = /\b(?:thank\s*you|gracias)\b/i;
+const THANKS_OR_RECEIVED = /\b(?:thank\s*you|gracias|received|recibido)\b/i;
+export const CHARGE = -1, PAID_BACK = 1, PAYMENT_TO_CARD = 2;
+
+// A "Status" column. Rows it marks as never completed moved no money; rows it marks as
+// pending may still change. Every other word (posted, cleared, completed, gebucht) is a row
+// like any other.
+const STATUS_NAMES = wordSet('status|state|estado|transaction status|txn status|trans status'
+  + '|payment status|booking status|estado de la operacion|estado del movimiento');
+const SAYS_NOT_COMPLETED = wordSet('declined|reverted|failed|cancelled|canceled|rejected|voided|void'
+  + '|denied|rechazado|rechazada|cancelado|cancelada|fallido|fallida|denegado|denegada|anulado'
+  + '|anulada|abgelehnt|storniert');
+const SAYS_PENDING = wordSet('pending|pendiente|authorised|authorized|on hold|hold|vorgemerkt');
+export const COMPLETED = 0, PENDING = 1, NOT_COMPLETED = 2;
+
+const CATEGORY_NAMES = wordSet('category|categoria|subcategory|subcategoria|transaction category');
+
+// What stands for "yes" in a column named "Debit" or "Credit" that holds flags, not amounts.
+const FLAG_WORDS = wordSet('y|yes|x|true|s|si');
+
+// Card exports that write a charge as a positive amount and a payment as a negative one, and
+// can be told by their headers alone. Each entry: the name shown on the receipt, and a test
+// on the set of folded headers.
+const CARD_EXPORTS = [
+  { name: 'American Express', matches: headers => headers.has('card member') },
+  { name: 'Apple Card', matches: headers => headers.has('clearing date') && headers.has('purchased by') },
+  {
+    name: 'Discover',
+    matches: headers => headers.size === 5
+      && ['trans date', 'post date', 'description', 'amount', 'category'].every(name => headers.has(name)),
+  },
+];
+
 function scored(score, names) { return names.split('|').map(name => [name, score]); }
 
 /** -1 if a cell of a "Type" or "Dr/Cr" column says money out, 1 if it says money in, 0 if neither. */
@@ -101,9 +161,39 @@ export function typeSign(cell) {
   const said = fold(cell);
   if (said === '') {
     const mark = cell.trim();
-    return mark === '-' || mark === '−' ? -1 : mark === '+' ? 1 : 0;
+    return mark === '-' || mark === '\u2212' ? -1 : mark === '+' ? 1 : 0;
   }
   return SAYS_OUT.has(said) ? -1 : SAYS_IN.has(said) ? 1 : 0;
+}
+
+/** What a cell of a type or category column says in the words of a card statement: CHARGE,
+ *  PAID_BACK, PAYMENT_TO_CARD (a phrase only a card statement uses), or 0. */
+export function cardWord(cell) {
+  const said = fold(cell);
+  if (SAYS_CHARGE.has(said)) return CHARGE;
+  if (SAYS_PAYMENT_RECEIVED.has(said)) return PAYMENT_TO_CARD;
+  return SAYS_PAID_BACK.has(said) ? PAID_BACK : 0;
+}
+
+/** Whether a description is a card's line for a payment it received ("PAYMENT - THANK YOU"). */
+export function isPaymentToCard(description) {
+  const after = (first, then) => {
+    const found = first.exec(description);
+    return found !== null && then.test(description.slice(found.index + found[0].length));
+  };
+  return after(PAYMENT_WORD, THANKS_OR_RECEIVED) || after(THANKS, PAYMENT_WORD);
+}
+
+/** COMPLETED, PENDING or NOT_COMPLETED: what a cell of a "Status" column says. */
+export function statusOf(cell) {
+  const said = fold(cell);
+  return SAYS_NOT_COMPLETED.has(said) ? NOT_COMPLETED : SAYS_PENDING.has(said) ? PENDING : COMPLETED;
+}
+
+/** Whether a cell under "Debit" or "Credit" is a tick ("Y", "X", "Yes") and not an amount. */
+export function isFlag(cell) {
+  const mark = cell.trim();
+  return mark === '✓' || mark === '✔' || FLAG_WORDS.has(fold(mark));
 }
 
 function dateScore(header, folded) {
@@ -163,14 +253,18 @@ function markerScore(folded) {
 }
 
 /**
- * Header cells → the columns a statement needs:
+ * Header cells → the columns a statement needs, and the ones that are read beside them:
  *   { date, descriptions: number[], amount, amounts: number[], debit, credit,
- *     primary: 'amount' | 'debit-credit', types: number[] }
+ *     primary: 'amount' | 'debit-credit', types: number[], categories: number[],
+ *     status, card }
  * date, amount, debit and credit are column indices, -1 for a money column the file does not
  * have (at least one of the three exists). The lists are ranked, best first:
  *   descriptions  a row's description is its first non-empty cell among these
  *   amounts       every header that names an amount; `amount` is amounts[0]
  *   types         columns that may say debit or credit; a row takes the first that does
+ *   categories    "Category" columns: read only for the words of a card statement
+ * status is the column that says pending or declined, or -1. card is the name of a card
+ * export known by its headers to write charges without a minus sign, or null.
  * primary says which money cells a row is read from when the file has both an amount and
  * debit/credit columns: 'amount' means the amount cell, and the debit/credit cells on a row
  * where it is empty or not a number; 'debit-credit' means those two only (the amount column
@@ -223,10 +317,25 @@ export function mapColumns(headers) {
       || (entry.score >= DESCRIPTION_ALTERNATIVE && !money.includes(entry.column) && !types.includes(entry.column)))
     .map(entry => entry.column);
 
+  const used = [date, ...descriptions, ...money, ...types];
+  const named = wanted => columnsOf(ranked((name, foldedName) => (wanted.has(foldedName) ? 1 : 0), used));
+  // "State" is also where an export keeps the merchant's state (CA, NY): beside a column
+  // that says status in its name, that one is the status.
+  const statusLike = named(STATUS_NAMES);
+  const statuses = [...statusLike.filter(column => folded[column].includes('status')), ...statusLike];
+  const amount = amounts.length ? amounts[0].column : -1;
+  const debit = debits.length ? debits[0].column : -1, credit = credits.length ? credits[0].column : -1;
+  // a known card export is one signed amount column; with debit and credit columns the
+  // direction is already in the header
+  const headerSet = new Set(folded);
+  const cardExport = amount !== -1 && debit === -1 && credit === -1
+    ? CARD_EXPORTS.find(known => known.matches(headerSet)) : undefined;
+
   return {
     date, descriptions,
-    amount: amounts.length ? amounts[0].column : -1, amounts: columnsOf(amounts),
-    debit: debits.length ? debits[0].column : -1, credit: credits.length ? credits[0].column : -1,
-    primary, types,
+    amount, amounts: columnsOf(amounts), debit, credit,
+    primary, types, categories: named(CATEGORY_NAMES),
+    status: statuses.length ? statuses[0] : -1,
+    card: cardExport ? cardExport.name : null,
   };
 }

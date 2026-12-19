@@ -3,7 +3,7 @@
 // without a DOM; the browser test covers the rendered result.
 import { test, eq, ok, close } from './harness.js';
 import { stripModel, timeShares, fmtMs, fmtBytes, describeFormat, quarantineCSV } from '../src/ui/strip.js';
-import { traceSummary, moreLabel, rowSource } from '../src/ui/trace.js';
+import { traceSummary, moreLabel, rowSource, focusReturnTarget } from '../src/ui/trace.js';
 import { ridgePaths, smoothDaily, daysInMonth, ridgeFacts, rangeCaption, labelStep, rangeLabel, rangeMove } from '../src/ui/range.js';
 import { barLabels, barsWidth, fitFontSize, heatmapGeometry } from '../src/charts.js';
 import {
@@ -536,6 +536,16 @@ test('traces: arrow keys inside the charts', () => {
   eq([stackMove(marks, months, 0, 'ArrowRight'), stackMove(marks, months, 3, 'ArrowLeft')], [2, 1], 'same category, next month;');
   eq(stackMove(marks, months, 3, 'ArrowRight'), 4, 'no Travel in March: the month\'s first segment;');
   eq([stackMove(marks, months, 0, 'ArrowLeft'), stackMove(marks, months, 5, 'ArrowRight')], [null, null], 'the ends stay put;');
+});
+
+test('trace: the focus goes back to the control that opened the sheet, not to whatever had focus', () => {
+  const button = { focus() {}, isConnected: true }, body = { focus() {}, isConnected: true };
+  // Safari on macOS does not focus a button on a mouse click: the focused element is the body.
+  ok(focusReturnTarget(button, body) === button, 'the named opener wins');
+  ok(focusReturnTarget(undefined, body) === body, 'no opener: the focused element, as before');
+  ok(focusReturnTarget({ focus() {}, isConnected: false }, body) === body, 'an opener that left the page cannot take focus');
+  ok(focusReturnTarget({ isConnected: true }, body) === body, 'nor can something that is not focusable');
+  eq(focusReturnTarget(undefined, undefined), null);
 });
 
 test('tooltip: stays inside the window', () => {
