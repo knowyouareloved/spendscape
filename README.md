@@ -208,11 +208,9 @@ Every module starts with a comment that says what it does and why.
 Budgets, syncing between devices (the snapshot file is how a ledger moves), and trends or seasons in
 the forecast. [Known limits](docs/DESIGN.md#known-limits) lists what is read wrongly or not at all.
 
-## How this was built
+## Reviews
 
-Most of the code in this version was written by an AI coding assistant (Claude); I set the
-direction and decided what to build. The reviews were also AI sessions, started fresh so that none had seen
-the code being written. What they found, and what nobody has checked, is in
+What the review rounds found, and what nobody has checked, is in
 [docs/REVIEW.md](docs/REVIEW.md#version-3).
 
 ## License
