@@ -1,5 +1,7 @@
 # Spendscape
 
+> **Moved.** Spendscape is now developed in [Scott-Summers](https://github.com/knowyouareloved/Scott-Summers/tree/main/spendscape), beside Tokyo Comps and the forecasting studies. The page is at https://hiroyukisen.com/Scott-Summers/spendscape/. A ledger you kept on your device at the old address opens there with the same passphrase; once saved there, open it there. This repository keeps the history and gets no new features.
+
 **A small data engine in a browser tab, with a personal-finance dashboard on top.**
 
 Drop in the CSV files your bank gives you, overlapping, in any order, as often as you like. You
