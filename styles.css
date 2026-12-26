@@ -84,6 +84,10 @@ select {
 input[type=search] { -webkit-appearance: none; appearance: none; }
 .select { display: flex; gap: 6px; align-items: center; color: var(--muted); font-size: 13px; }
 
+.moved { margin: 0; padding: 9px 16px; text-align: center; font-size: 14px; background: var(--surface-2); border-bottom: 1px solid var(--border); }
+.moved a { color: var(--accent-text); overflow-wrap: anywhere; }
+@media print { .moved { display: none; } }
+
 /* Landing */
 .landing { max-width: 720px; margin: 4vh auto 0; text-align: center; }
 .eyebrow { color: var(--good); font-weight: 600; font-size: 14px; margin: 0 0 12px; }
