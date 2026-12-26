@@ -74,7 +74,10 @@ test('strip: ribbon shares are each stage\'s part of the time and sum to exactly
     ribbon.forEach((r, i) => close(r.pct, (ms[i] / total) * 100, 0.11));
   }
   eq(timeShares([{ id: 'parse', ms: 0 }, { id: 'dedupe', ms: 0 }]), [], 'no timings, no ribbon;');
-  eq(stripModel(demoRun().run).ribbon.map(r => r.id), ['parse', 'dedupe', 'categorise', 'aggregate']);
+  // Given times, not measured ones: a browser may round its clock, and a fast machine then measures 0 for every stage.
+  const { run } = demoRun(), timed = ms => stripModel({ ...run, stages: run.stages.map(stage => ({ ...stage, ms })) }).ribbon;
+  eq(timed(2).map(r => r.id), ['parse', 'dedupe', 'categorise', 'aggregate']);
+  eq(timed(0), [], 'a run too fast for the clock has no ribbon;');
 });
 
 test('strip: quarantine rows say where, what and why; a failed file keeps its error', () => {
